@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python-Syntaxprüfung
+        run: python3 -m py_compile repair-tool.py
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck --severity=warning install.sh
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: CLI-Smoke-Test
+        run: |
+          python3 repair-tool.py --version
+          python3 repair-tool.py repair --help
+          echo "Test" > /tmp/test.txt
+          python3 repair-tool.py repair /tmp/test.txt --analyze
+
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Benutzerweite Installation testen
+        run: |
+          ./install.sh
+          test -x "$HOME/.local/bin/repair-tool"
+          test -f "$HOME/.local/share/applications/repair-tool.desktop"
+          "$HOME/.local/bin/repair-tool" --version
+          ./install.sh --uninstall
+          test ! -e "$HOME/.local/share/repair-tool"
