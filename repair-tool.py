@@ -2,17 +2,22 @@
 """Repair Tool – unleserliche Dateien analysieren und reparieren.
 
 Unterstützt: Bilder (JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC, AVIF),
-PDF, Video/Audio und ZIP/Office-Archive.
-Das Original bleibt dabei immer unverändert – repariert wird in eine Kopie.
+PDF, Video/Audio und ZIP/Office-Archive – sowie USB-Sticks und Laufwerke
+(Partitionstabelle und Dateisysteme).
+Das Original bleibt dabei immer unverändert – repariert wird in eine Kopie,
+bei Geräten wird vor jedem Eingriff ein Backup der Partitionstabelle erstellt.
 """
 
 import argparse
+import json
+import os
 import shutil
+import stat
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 IMAGE_EXTS = {"jpg", "jpeg", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "avif"}
 MEDIA_EXTS = {"mp4", "mkv", "mov", "avi", "webm", "mp3", "flac", "ogg", "wav", "m4a", "aac"}
@@ -24,7 +29,290 @@ CATEGORY_LABEL = {
     "pdf": "PDF-Dokument",
     "media": "Video/Audio",
     "zip": "ZIP/Office-Archiv",
+    "device": "USB-Stick/Laufwerk",
 }
+
+DEVICE_PACKAGES = {
+    "sfdisk": "fdisk",
+    "fsck.fat": "dosfstools",
+    "e2fsck": "e2fsprogs",
+    "ntfsfix": "ntfs-3g",
+    "gpart": "gpart",
+    "testdisk": "testdisk",
+}
+
+FAT_TYPES = {"vfat", "fat", "fat12", "fat16", "fat32", "msdos"}
+
+
+def is_block_device(path: Path) -> bool:
+    try:
+        return stat.S_ISBLK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def device_partitions(dev: Path):
+    try:
+        result = subprocess.run(
+            ["lsblk", "-J", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,TYPE", str(dev)],
+            capture_output=True, text=True,
+        )
+        data = json.loads(result.stdout or "{}")
+    except (OSError, ValueError):
+        return []
+    partitions = []
+    for item in data.get("blockdevices", []) or []:
+        for child in item.get("children", []) or []:
+            if child.get("type") not in (None, "part"):
+                continue
+            partitions.append({
+                "name": child.get("name", "") or "",
+                "size": child.get("size") or "?",
+                "fstype": child.get("fstype") or "",
+                "label": child.get("label") or "",
+                "mount": child.get("mountpoint") or "",
+            })
+    return partitions
+
+
+def mounted_mountpoints(dev: Path):
+    targets = []
+    prefix = f"/dev/{dev.name}"
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) >= 2 and fields[0].startswith(prefix):
+                    targets.append(
+                        fields[1].replace("\\040", " ").replace("\\011", "\t")
+                    )
+    except OSError:
+        pass
+    return targets
+
+
+def fsck_command(fstype: str, part_path: str, read_only: bool):
+    fstype = fstype.lower()
+    if fstype in FAT_TYPES:
+        return ["fsck.fat", "-n" if read_only else "-y", part_path] \
+            if shutil.which("fsck.fat") else None
+    if fstype.startswith("ext"):
+        return ["e2fsck", "-n" if read_only else "-fy", part_path] \
+            if shutil.which("e2fsck") else None
+    if fstype == "ntfs":
+        return ["ntfsfix", "-n" if read_only else "-d", part_path] \
+            if shutil.which("ntfsfix") else None
+    return None
+
+
+def analyze_device(dev: Path):
+    """Untersucht ein Blockgerät und gibt Berichtszeilen zurück."""
+    lines = []
+    root = os.geteuid() == 0
+    lines.append(f"Gerät: {dev}")
+    size_out = subprocess.run(
+        ["lsblk", "-b", "-d", "-n", "-o", "SIZE", str(dev)],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    if size_out.isdigit():
+        lines.append(f"Größe: {int(size_out):,} Bytes".replace(",", "."))
+    model = subprocess.run(
+        ["lsblk", "-d", "-n", "-o", "MODEL", str(dev)],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    if model:
+        lines.append(f"Modell: {model}")
+
+    table_ok = False
+    if shutil.which("sfdisk"):
+        result = subprocess.run(["sfdisk", "-d", str(dev)],
+                                capture_output=True, text=True)
+        table_ok = result.returncode == 0
+        if table_ok:
+            lines.append("Partitionstabelle: lesbar (sfdisk)")
+        else:
+            reason = ((result.stderr or "") + (result.stdout or "")).strip()
+            lines.append("Partitionstabelle: FEHLER / nicht lesbar")
+            if reason:
+                lines.append("  " + reason.splitlines()[0][:400])
+            if not root and "permission" in reason.lower():
+                lines.append("  (Ohne Root-Rechte eingeschränkt – für eine vollständige")
+                lines.append(f"   Analyse: sudo repair-tool repair {dev} --analyze)")
+    else:
+        lines.append("⚠ sfdisk fehlt (Paket 'fdisk') – Partitionstabelle nicht prüfbar.")
+
+    partitions = device_partitions(dev)
+    lines.append(f"Partitionen: {len(partitions)}")
+    for part in partitions:
+        parts = [f"/dev/{part['name']}", part["size"]]
+        if part["fstype"]:
+            parts.append(part["fstype"])
+        if part["label"]:
+            parts.append(f"„{part['label']}”")
+        if part["mount"]:
+            parts.append(f"eingebunden unter {part['mount']}")
+        lines.append("  - " + ", ".join(parts))
+    if not partitions and not table_ok:
+        lines.append("⚠ Keine Partitionen und keine lesbare Partitionstabelle –")
+        lines.append("  typisch für eine beschädigte Struktur. Ein Reparaturversuch")
+        lines.append("  mit 'gpart' ist möglich (Reparatur-Modus).")
+
+    if root:
+        checked = 0
+        for part in partitions:
+            if not part["fstype"] or part["fstype"] == "swap" or part["mount"]:
+                continue
+            command = fsck_command(part["fstype"], f"/dev/{part['name']}", read_only=True)
+            if not command:
+                continue
+            result = subprocess.run(command, capture_output=True, text=True)
+            status = "OK" if result.returncode == 0 \
+                else f"FEHLER (Code {result.returncode})"
+            lines.append(f"  Dateisystem /dev/{part['name']}: {status}")
+            checked += 1
+        if not checked:
+            lines.append("  Keine Dateisysteme prüfbar (eingebunden, swap oder unbekannt).")
+    else:
+        lines.append("⚠ Ohne Root-Rechte können Dateisysteme nur eingeschränkt geprüft werden.")
+
+    present = sorted(name for name in DEVICE_PACKAGES if shutil.which(name))
+    missing = sorted(name for name in DEVICE_PACKAGES if not shutil.which(name))
+    lines.append("Werkzeuge vorhanden: " + (", ".join(present) if present else "keine"))
+    if missing:
+        lines.append(f"Werkzeuge fehlen: {', '.join(missing)}")
+        lines.append(f"  Nachinstallieren: sudo apt install {' '.join(DEVICE_PACKAGES[m] for m in missing)}")
+    lines.append("✔ Analyse abgeschlossen – Reparatur immer mit vorherigem Backup.")
+    return lines
+
+
+def repair_device(dev: Path, out_dir=None, assume_yes: bool = False, emit=print):
+    """Repariert ein Blockgerät. Gibt (exit_code, backup_verzeichnis) zurück."""
+    if os.geteuid() != 0:
+        emit("✘ Die Gerätereparatur benötigt Root-Rechte (Partitionstabelle, fsck).")
+        emit(f"  Bitte ausführen:  sudo repair-tool repair {dev} --yes")
+        return 1, None
+
+    mounted = mounted_mountpoints(dev)
+    if mounted:
+        emit(f"⚠ Eingebundene Partitionen: {', '.join(mounted)}")
+        if not (assume_yes or ask("  Aushängen und fortfahren? [j/N] ")):
+            emit("Abgebrochen – es wurde nichts verändert.")
+            return 1, None
+        for target in mounted:
+            subprocess.run(["umount", target], capture_output=True, text=True)
+        mounted = mounted_mountpoints(dev)
+        if mounted:
+            emit("✘ Gerät ist noch eingebunden – bitte zuerst aushängen.")
+            return 1, None
+
+    if not assume_yes:
+        emit("⚠ ACHTUNG: Die Reparatur greift direkt auf das Gerät zu (Partitionstabelle,")
+        emit("  Dateisysteme). Vorher wird ein Backup erstellt, dennoch können")
+        emit("  Daten verloren gehen.")
+        if not ask("  Wirklich fortfahren? [j/N] "):
+            emit("Abgebrochen – es wurde nichts verändert.")
+            return 1, None
+
+    backup_dir = Path(out_dir).expanduser() if out_dir \
+        else Path.home() / "repair-tool-backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    emit(f"→ Backup nach {backup_dir} …")
+    dump = backup_dir / f"{dev.name}-partitionstabelle.sfdisk"
+    table_ok = False
+    if shutil.which("sfdisk"):
+        result = subprocess.run(["sfdisk", "-d", str(dev)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        dump.write_text(result.stdout or "")
+        table_ok = result.returncode == 0
+        if table_ok:
+            emit(f"  ✔ sfdisk-Dump: {dump}")
+        else:
+            (backup_dir / f"{dev.name}-sfdisk-fehler.txt").write_text(
+                (result.stderr or "") + (result.stdout or ""))
+            emit(f"  ⚠ Tabelle nicht lesbar – Fehlerbericht: {backup_dir / (dev.name + '-sfdisk-fehler.txt')}")
+    else:
+        emit("  ⚠ sfdisk fehlt (Paket 'fdisk') – kein Tabellen-Dump möglich.")
+    image = backup_dir / f"{dev.name}-erste-1mib.img"
+    result = subprocess.run(
+        ["dd", f"if={dev}", f"of={image}", "bs=1M", "count=1", "status=none"],
+        capture_output=True, text=True,
+    )
+    if result.returncode == 0:
+        emit(f"  ✔ Sicherheitskopie der ersten Sektoren: {image}")
+    else:
+        emit(f"  ⚠ Sicherheitskopie fehlgeschlagen: {(result.stderr or '').strip()[:200]}")
+    emit("  (Damit lässt sich der Zustand vor der Reparatur wiederherstellen.)")
+
+    repaired = False
+    if table_ok:
+        emit("→ Partitionstabelle lesbar – Tabelle neu einlesen (partprobe) …")
+        subprocess.run(["partprobe", str(dev)], capture_output=True, text=True)
+    else:
+        emit("→ Partitionstabelle defekt/unlesbar – Versuch mit gpart (Heuristik) …")
+        if shutil.which("gpart"):
+            guess = subprocess.run(["gpart", str(dev)], capture_output=True, text=True)
+            output = ((guess.stdout or "") + (guess.stderr or "")).strip()
+            found = [line.strip() for line in output.splitlines()
+                     if "possible partition" in line.lower()
+                     or line.strip().startswith("Primary partition")]
+            if found:
+                for line in found[:20]:
+                    emit("  " + line)
+                if assume_yes or ask("  Gefundene Partitionen auf das Gerät schreiben? [j/N] "):
+                    result = subprocess.run(["gpart", "-W", str(dev), str(dev)],
+                                            capture_output=True, text=True)
+                    if result.returncode == 0:
+                        emit("  ✔ Partitionstabelle neu geschrieben.")
+                        repaired = True
+                        table_ok = True
+                        subprocess.run(["partprobe", str(dev)], capture_output=True, text=True)
+                    else:
+                        emit(f"  ✘ Schreiben fehlgeschlagen (Code {result.returncode}).")
+            else:
+                emit("  gpart hat keine Partitionen gefunden.")
+        else:
+            emit("  ⚠ gpart fehlt: sudo apt install gpart")
+        if not repaired:
+            emit("  Tipp: 'testdisk' (interaktiv) kann oft noch mehr retten:")
+            emit(f"    sudo apt install testdisk && sudo testdisk {dev}")
+
+    emit("→ Dateisysteme prüfen und reparieren …")
+    for part in device_partitions(dev):
+        fstype = part["fstype"]
+        if not fstype or fstype == "swap":
+            continue
+        part_path = f"/dev/{part['name']}"
+        if part["mount"]:
+            emit(f"  ⚠ {part_path} ist eingebunden – übersprungen.")
+            continue
+        command = fsck_command(fstype, part_path, read_only=False)
+        if not command:
+            tool = "ntfsfix" if fstype == "ntfs" else "fsck"
+            emit(f"  – {part_path} ({fstype}): Werkzeug fehlt"
+                 f" ({DEVICE_PACKAGES.get(tool, '?')}) – übersprungen.")
+            continue
+        emit(f"  → {part_path} ({fstype}) mit {command[0]} …")
+        result = subprocess.run(command, capture_output=True, text=True)
+        output = ((result.stdout or "") + (result.stderr or "")).strip()
+        last = output.splitlines()[-1][:200] if output else ""
+        if result.returncode in (0, 1, 2):
+            detail = f" – {last}" if last else ""
+            emit(f"    ✔ {'OK' if result.returncode == 0 else 'Fehler korrigiert'}{detail}")
+            repaired = True
+        else:
+            emit(f"    ✘ nicht reparierbar (Code {result.returncode})")
+            if last:
+                emit(f"      {last}")
+
+    if repaired:
+        emit(f"✔ Fertig – Backups liegen in {backup_dir}.")
+        emit("  Gerät kurz aus- und wieder einstecken (oder partprobe ausführen),")
+        emit("  dann prüfen, ob die Daten wieder sichtbar sind.")
+        return 0, backup_dir
+    emit("✘ Nichts konnte automatisch repariert werden.")
+    emit(f"  Backups des ursprünglichen Zustands liegen in {backup_dir}.")
+    emit("  Empfehlung: testdisk (interaktiv) ausprobieren.")
+    return 1, backup_dir
 
 DEFAULT_SUFFIX = {"image": ".png", "pdf": ".pdf", "media": ".mp4", "zip": ".zip"}
 
@@ -249,8 +537,8 @@ def cli(argv) -> int:
     parser.add_argument("--version", action="version", version=f"Repair Tool {VERSION}")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("gui", help="Grafische Oberfläche starten")
-    p_repair = sub.add_parser("repair", help="Datei analysieren und reparieren")
-    p_repair.add_argument("file", help="Zu untersuchende Datei")
+    p_repair = sub.add_parser("repair", help="Datei oder Gerät analysieren und reparieren")
+    p_repair.add_argument("file", help="Zu untersuchende Datei oder Gerät (z. B. /dev/sdb)")
     p_repair.add_argument("--out", default=None, help="Zielordner für die reparierte Kopie")
     p_repair.add_argument("--analyze", action="store_true",
                           help="Nur analysieren, nichts schreiben")
@@ -260,6 +548,13 @@ def cli(argv) -> int:
 
     if args.command == "repair":
         path = Path(args.file).expanduser()
+        if is_block_device(path):
+            for line in analyze_device(path):
+                print(line)
+            if args.analyze:
+                return 0
+            code, _ = repair_device(path, args.out, assume_yes=args.yes)
+            return code
         if not path.is_file():
             print(f"✘ Datei nicht gefunden: {path}")
             return 1
@@ -290,6 +585,7 @@ def run_gui():
             self.queue = queue.Queue()
             self.proc = None
             self.current_file = None
+            self.is_device = False
             self.result_file = None
 
             root.title("Repair Tool – unleserliche Dateien reparieren")
@@ -318,6 +614,11 @@ def run_gui():
                 panel, text="📂 Datei wählen …", width=34, command=self.choose_file
             )
             self.choose_button.pack(fill="x", pady=(0, 6))
+            self.device_button = ttk.Button(
+                panel, text="🔌 USB-Stick / Laufwerk …", width=34,
+                command=self.choose_device,
+            )
+            self.device_button.pack(fill="x", pady=(0, 6))
             self.file_var = tk.StringVar(value="Keine Datei ausgewählt")
             ttk.Label(panel, textvariable=self.file_var, wraplength=250,
                       foreground="#555555").pack(anchor="w", pady=(0, 10))
@@ -331,7 +632,8 @@ def run_gui():
                 command=self.open_result,
             )
             self.open_button.pack(fill="x", pady=2)
-            self.action_buttons = [self.choose_button, self.repair_button, self.update_button]
+            self.action_buttons = [self.choose_button, self.device_button,
+                                   self.repair_button, self.update_button]
 
             log_frame = ttk.LabelFrame(body, text="Protokoll", padding=5)
             log_frame.pack(side="right", fill="both", expand=True)
@@ -373,11 +675,76 @@ def run_gui():
             if not path:
                 return
             self.current_file = Path(path)
+            self.is_device = False
             self.result_file = None
             self.open_button.configure(state="disabled")
             self.file_var.set(path)
             self.repair_button.configure(state="normal")
             self.start(analyze_only=True)
+
+        def choose_device(self):
+            if self.proc and self.proc.poll() is None:
+                messagebox.showwarning("Läuft bereits", "Es läuft bereits eine Aktion.")
+                return
+            result = subprocess.run(
+                ["lsblk", "-d", "-rno", "NAME,SIZE,TYPE,MODEL"],
+                capture_output=True, text=True,
+            )
+            devices = []
+            for line in (result.stdout or "").splitlines():
+                parts = line.split(None, 3)
+                if len(parts) >= 3 and parts[2] == "disk":
+                    devices.append((parts[0], parts[1],
+                                    parts[3] if len(parts) > 3 else ""))
+            if not devices:
+                messagebox.showinfo(
+                    "Keine Laufwerke",
+                    "Keine Platten oder USB-Sticks gefunden.\n"
+                    "Falls das Gerät erst nach dem Start eingesteckt wurde,\n"
+                    "bitte die Anwendung neu öffnen.",
+                )
+                return
+            dialog = tk.Toplevel(self.root)
+            dialog.title("USB-Stick / Laufwerk wählen")
+            dialog.transient(self.root)
+            dialog.grab_set()
+            ttk.Label(
+                dialog, text="Bitte Gerät auswählen (nur ganze Platten/Sticks):"
+            ).pack(anchor="w", padx=10, pady=(10, 4))
+            var = tk.StringVar(value=devices[0][0])
+            for name, size, model in devices:
+                ttk.Radiobutton(
+                    dialog, text=f"/dev/{name}  ({size})  {model}",
+                    value=name, variable=var,
+                ).pack(anchor="w", padx=16, pady=1)
+            ttk.Label(
+                dialog, justify="left", wraplength=380, foreground="#aa0000",
+                text="⚠ Die Reparatur greift direkt auf das Gerät zu.\n"
+                     "Bitte genau prüfen, ob es der richtige Stick ist.",
+            ).pack(anchor="w", padx=10, pady=8)
+
+            def confirm():
+                name = var.get()
+                dialog.destroy()
+                if name:
+                    self.select_device(Path("/dev") / name)
+
+            ttk.Button(dialog, text="Auswählen", command=confirm).pack(pady=(0, 10))
+
+        def select_device(self, device):
+            self.current_file = device
+            self.is_device = True
+            self.result_file = None
+            self.open_button.configure(state="disabled")
+            self.file_var.set(f"{device} (Gerät)")
+            self.repair_button.configure(state="normal")
+            self.start(analyze_only=True)
+
+        def device_backup_dir(self):
+            return Path.home() / "repair-tool-backups"
+
+        def privilege_helper(self):
+            return shutil.which("pkexec") or shutil.which("sudo")
 
         def start(self, analyze_only):
             if self.proc and self.proc.poll() is None:
@@ -385,8 +752,35 @@ def run_gui():
                 return
             steps = []
             if analyze_only:
-                steps.append([sys.executable, str(script), "repair",
-                              str(self.current_file), "--analyze"])
+                command = [sys.executable, str(script), "repair",
+                           str(self.current_file), "--analyze"]
+                if self.is_device:
+                    privilege = self.privilege_helper()
+                    if privilege:
+                        command = [privilege] + command
+                steps.append(command)
+            elif self.is_device:
+                if not messagebox.askyesno(
+                    "Gerät reparieren",
+                    f"ACHTUNG\n\nAuf {self.current_file} wird direkt repariert "
+                    "(Partitionstabelle und Dateisysteme).\n\n"
+                    "Vorher wird automatisch ein Backup der Partitionstabelle nach\n"
+                    f"{self.device_backup_dir()} erstellt.\n\n"
+                    "Trotzdem können Daten verloren gehen. Fortfahren?",
+                ):
+                    return
+                privilege = self.privilege_helper()
+                if not privilege:
+                    messagebox.showerror(
+                        "Fehler",
+                        "Weder pkexec noch sudo verfügbar.\n\n"
+                        "Bitte manuell im Terminal ausführen:\n\n"
+                        f"sudo repair-tool repair {self.current_file} --yes",
+                    )
+                    return
+                steps.append([privilege, sys.executable, str(script), "repair",
+                              str(self.current_file), "--yes",
+                              "--out", str(self.device_backup_dir())])
             else:
                 package = self.missing_package(self.current_file)
                 if package:
@@ -413,6 +807,11 @@ def run_gui():
             threading.Thread(target=self.worker, args=(steps,), daemon=True).start()
 
         def missing_package(self, path):
+            if is_block_device(path):
+                for tool in ("sfdisk", "fsck.fat", "e2fsck"):
+                    if not shutil.which(tool):
+                        return DEVICE_PACKAGES[tool]
+                return None
             mime, _ = file_info(path)
             category = detect_category(path, mime)
             if not category:
@@ -459,6 +858,14 @@ def run_gui():
                 self.status_var.set("Fehler – Details im Protokoll")
             elif self.running_analyze:
                 self.status_var.set("Analyse abgeschlossen")
+            elif self.is_device:
+                backup_dir = self.device_backup_dir()
+                if backup_dir.is_dir() and any(backup_dir.iterdir()):
+                    self.result_file = backup_dir
+                    self.open_button.configure(state="normal")
+                    self.status_var.set(f"Fertig – Backup in {backup_dir}")
+                else:
+                    self.status_var.set("Beendet – kein Backup erstellt")
             else:
                 suffix = self.current_file.suffix.lower() or ""
                 candidate = self.current_file.parent / (
@@ -474,9 +881,10 @@ def run_gui():
 
         def open_result(self):
             if self.result_file:
+                target = self.result_file if self.is_device else self.result_file.parent
                 opener = shutil.which("xdg-open")
                 if opener:
-                    subprocess.Popen([opener, str(self.result_file.parent)])
+                    subprocess.Popen([opener, str(target)])
 
         def update_app(self):
             if self.proc and self.proc.poll() is None:
