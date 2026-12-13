@@ -85,7 +85,7 @@ Exec=${BIN_DIR}/${NAME}-gui
 Icon=repair-tool
 Terminal=false
 Categories=Utility;Graphics;
-Keywords=reparatur;datei;bild;pdf;archiv;
+Keywords=reparatur;datei;bild;pdf;archiv;usb;stick;laufwerk;partition;
 DESKTOP
 
 chmod 644 "${APP_DIR}/${NAME}.desktop" "${ICON_DIR}/repair-tool.svg"
