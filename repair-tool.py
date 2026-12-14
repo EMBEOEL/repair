@@ -451,24 +451,32 @@ def carve(src: Path, out_dir=None, assume_yes: bool = False, emit=print):
     emit(f"→ photorec durchsucht {src} nach wiederherstellbaren Dateien …")
     emit("  (Nur lesend – die Quelle wird nicht verändert. Das kann bei")
     emit("   großen Quellen längere Zeit dauern.)")
-    emit(f"→ Gefundene Dateien landen in {dest} (Unterverzeichnisse rec_up*).")
+    emit(f"→ Gefundene Dateien landen in {dest} (Unterverzeichnisse recup_dir.*).")
     recovered_dirs = []
     result = None
-    for commands in (["none", "search"], ["whole", "search"], ["search"]):
-        result = subprocess.run(
-            ["photorec", "/d", str(dest), "/cmd", str(src)] + commands,
+    for commands in (["search"], ["wholespace", "search"],
+                     ["fileopt,everything,enable", "search"]):
+        result = subprocess.Popen(
+            ["photorec", "/log", "/d", f"{dest}{os.sep}", "/cmd", str(src)]
+            + commands,
+            stdin=subprocess.PIPE,
         )
-        recovered_dirs = sorted(dest.glob("rec_up*"))
+        try:
+            code = result.wait()
+        finally:
+            if result.stdin and not result.stdin.closed:
+                result.stdin.close()
+        recovered_dirs = sorted(dest.glob("recup_dir*"))
         if recovered_dirs:
             break
         emit(f"  photorec-Modus „{','.join(commands)}” ohne Fund – nächster Versuch …")
-    if result.returncode == 0 and recovered_dirs:
+    if code == 0 and recovered_dirs:
         total = sum(1 for _ in dest.rglob("*") if _.is_file())
         emit(f"✔ Datenrettung beendet – {total} Dateien in {dest}")
         emit("  Tipp: Gerettete Dateien haben keine Originalnamen – unter")
-        emit("  rec_up* liegen sie sortiert nach Dateityp.")
+        emit("  recup_dir.* liegen sie sortiert nach Dateityp.")
         return 0, dest
-    emit(f"✘ photorec wurde ohne Ergebnis beendet (Code {result.returncode}).")
+    emit(f"✘ photorec wurde ohne Ergebnis beendet (Code {code}).")
     emit("  Für mehr Kontrolle (Dateitypen, einzelne Partitionen):")
     emit(f"    photorec {src}")
     return 1, dest

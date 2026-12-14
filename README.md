@@ -61,7 +61,7 @@ In der GUI über **„🔌 USB-Stick / Laufwerk …"**, das Öffnen einer `.img`
 
 ## Datenrettung (photorec)
 
-`repair-tool carve <quelle>` lässt **photorec** die Quelle nur lesend nach wiederherstellbaren Dateien durchsuchen – das funktioniert auch, wenn die Partitionstabelle oder das Dateisystem kaputt ist. Gefundene Dateien landen (ohne Originalnamen, sortiert nach Typ) in `~/repair-tool-recovered/` bzw. im mit `--out` angegebenen Ordner.
+`repair-tool carve <quelle>` lässt **photorec** die Quelle nur lesend nach wiederherstellbaren Dateien durchsuchen – das funktioniert auch, wenn die Partitionstabelle oder das Dateisystem kaputt ist. Gefundene Dateien landen (ohne Originalnamen, sortiert nach Typ) in `~/repair-tool-recovered/recup_dir.*` bzw. im mit `--out` angegebenen Ordner.
 
 > Hinweis zu **Recuva**: Recuva ist Windows-Proprietärsoftware und lässt sich hier nicht einbinden. Für gelöschte Dateien auf NTFS gibt es als Open-Source-Alternative `ntfsundelete` (Paket `ntfs-3g`); für alles andere sind `photorec` und `testdisk` die passenden Werkzeuge.
 

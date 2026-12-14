@@ -70,16 +70,7 @@ jobs:
           img[1024*1024:1024*1024+len(png)] = png
           open('/tmp/carve-src.img', 'wb').write(bytes(img))
           PY
-          python3 repair-tool.py carve /tmp/carve-src.img --out /tmp/recovered --yes || true
-
-          for CMD in "fileopt,everything,enable,search" "search"; do
-            rm -rf /tmp/rec-test /tmp/pr-work && mkdir -p /tmp/pr-work
-            (cd /tmp/pr-work && sleep 15 | photorec /log /d /tmp/rec-test /cmd /tmp/carve-src.img "$CMD" > /tmp/pr.log 2>&1 || true)
-            echo "=== MODE=$CMD FILES=$(find /tmp/rec-test -type f 2>/dev/null | wc -l)"
-            ls -la /tmp/rec-test 2>/dev/null | head -5
-            sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/pr.log | grep -v '^[[:space:]]*$' | tail -6
-            grep -E "Pass|Recovered|recover|blocksize|signature" /tmp/pr-work/photorec.log 2>/dev/null | head -12
-          done
+          python3 repair-tool.py carve /tmp/carve-src.img --out /tmp/recovered --yes
           test -n "$(find /tmp/recovered -name '*.png' -print -quit)"
 
   install:
