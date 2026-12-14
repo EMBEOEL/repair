@@ -89,7 +89,7 @@ def device_partitions_wait(dev: Path, attempts: int = 5, delay: float = 0.4):
     Kernel die Partitionen kurzzeitig noch nicht liefern."""
     partitions = []
     for _ in range(attempts):
-        partitions = device_partitions_wait(dev)
+        partitions = device_partitions(dev)
         if partitions:
             return partitions
         time.sleep(delay)
