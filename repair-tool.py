@@ -2,8 +2,9 @@
 """Repair Tool – unleserliche Dateien analysieren und reparieren.
 
 Unterstützt: Bilder (JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC, AVIF),
-PDF, Video/Audio und ZIP/Office-Archive – sowie USB-Sticks und Laufwerke
-(Partitionstabelle und Dateisysteme).
+PDF, Video/Audio und ZIP/Office-Archive – sowie USB-Sticks, Laufwerke
+(Partitionstabelle und Dateisysteme, auch exFAT) und Festplatten-Images
+(.img, .dd, .raw). Datenrettung mit photorec (`carve`).
 Das Original bleibt dabei immer unverändert – repariert wird in eine Kopie,
 bei Geräten wird vor jedem Eingriff ein Backup der Partitionstabelle erstellt.
 """
@@ -11,13 +12,15 @@ bei Geräten wird vor jedem Eingriff ein Backup der Partitionstabelle erstellt.
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
-VERSION = "1.1.0"
+VERSION = "1.3.0"
 
 IMAGE_EXTS = {"jpg", "jpeg", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "avif"}
 MEDIA_EXTS = {"mp4", "mkv", "mov", "avi", "webm", "mp3", "flac", "ogg", "wav", "m4a", "aac"}
@@ -36,10 +39,13 @@ DEVICE_PACKAGES = {
     "sfdisk": "fdisk",
     "fsck.fat": "dosfstools",
     "e2fsck": "e2fsprogs",
+    "fsck.exfat": "exfatprogs",
     "ntfsfix": "ntfs-3g",
     "gpart": "gpart",
     "testdisk": "testdisk",
 }
+
+DISK_IMAGE_EXTS = {"img", "dd", "raw", "dsk"}
 
 FAT_TYPES = {"vfat", "fat", "fat12", "fat16", "fat32", "msdos"}
 
@@ -49,6 +55,30 @@ def is_block_device(path: Path) -> bool:
         return stat.S_ISBLK(os.stat(path).st_mode)
     except OSError:
         return False
+
+
+def is_disk_image(path: Path) -> bool:
+    return path.is_file() and path.suffix.lower().lstrip(".") in DISK_IMAGE_EXTS
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b[()][0-9A-B]|\x1b[=>]|[\x00-\x08\x0b-\x1f]")
+SECTOR_RE = re.compile(r"Reading sector\s+(\d+)/(\d+)")
+
+
+def sanitize_output(line: str):
+    """Entfernt Terminal-Steuerzeichen (z. B. von photorec) aus einer Zeile."""
+    return ANSI_RE.sub("", line)
+
+
+def progress_from_output(line: str):
+    """Liefert den Fortschritt in Prozent aus photorecs 'Reading sector X/Y'."""
+    match = SECTOR_RE.search(line)
+    if not match:
+        return None
+    done, total = int(match.group(1)), int(match.group(2))
+    if total <= 0:
+        return None
+    return min(100.0, 100.0 * done / total)
 
 
 def device_partitions(dev: Path):
@@ -72,6 +102,18 @@ def device_partitions(dev: Path):
                 "label": child.get("label") or "",
                 "mount": child.get("mountpoint") or "",
             })
+    return partitions
+
+
+def device_partitions_wait(dev: Path, attempts: int = 5, delay: float = 0.4):
+    """device_partitions mit Wiederholung – nach partprobe/losetup kann der
+    Kernel die Partitionen kurzzeitig noch nicht liefern."""
+    partitions = []
+    for _ in range(attempts):
+        partitions = device_partitions(dev)
+        if partitions:
+            return partitions
+        time.sleep(delay)
     return partitions
 
 
@@ -99,17 +141,64 @@ def fsck_command(fstype: str, part_path: str, read_only: bool):
     if fstype.startswith("ext"):
         return ["e2fsck", "-n" if read_only else "-fy", part_path] \
             if shutil.which("e2fsck") else None
+    if fstype == "exfat":
+        return None if read_only \
+            else (["fsck.exfat", "-y", part_path] if shutil.which("fsck.exfat") else None)
     if fstype == "ntfs":
         return ["ntfsfix", "-n" if read_only else "-d", part_path] \
             if shutil.which("ntfsfix") else None
     return None
 
 
-def analyze_device(dev: Path):
+def attach_image(image: Path):
+    """Bindet ein Festplatten-Image als Loop-Gerät ein (Partitionen inklusive)."""
+    result = subprocess.run(["losetup", "-f", "--show", "-P", str(image)],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip()
+
+
+def detach_image(loop: str):
+    subprocess.run(["losetup", "-d", loop], capture_output=True, text=True)
+
+
+def parse_sfdisk_dump(text: str):
+    partitions = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("/") or ":" not in line:
+            continue
+        name, _, rest = line.partition(":")
+        fields = {}
+        for field in rest.split(","):
+            key, _, value = field.partition("=")
+            fields[key.strip()] = value.strip()
+        partitions.append({
+            "name": name.strip(),
+            "start": fields.get("start", "?"),
+            "size": fields.get("size", "?"),
+            "type": fields.get("type", "?"),
+        })
+    return partitions
+
+
+def device_tool_lines():
+    present = sorted(name for name in DEVICE_PACKAGES if shutil.which(name))
+    missing = sorted(name for name in DEVICE_PACKAGES if not shutil.which(name))
+    lines = ["Werkzeuge vorhanden: " + (", ".join(present) if present else "keine")]
+    if missing:
+        lines.append(f"Werkzeuge fehlen: {', '.join(missing)}")
+        lines.append(f"  Nachinstallieren: sudo apt install {' '.join(DEVICE_PACKAGES[m] for m in missing)}")
+    return lines
+
+
+def analyze_device(dev: Path, label: str = None):
     """Untersucht ein Blockgerät und gibt Berichtszeilen zurück."""
     lines = []
     root = os.geteuid() == 0
-    lines.append(f"Gerät: {dev}")
+    shown = label or str(dev)
+    lines.append(f"Gerät: {shown}")
     size_out = subprocess.run(
         ["lsblk", "-b", "-d", "-n", "-o", "SIZE", str(dev)],
         capture_output=True, text=True,
@@ -137,11 +226,11 @@ def analyze_device(dev: Path):
                 lines.append("  " + reason.splitlines()[0][:400])
             if not root and "permission" in reason.lower():
                 lines.append("  (Ohne Root-Rechte eingeschränkt – für eine vollständige")
-                lines.append(f"   Analyse: sudo repair-tool repair {dev} --analyze)")
+                lines.append(f"   Analyse: sudo repair-tool repair {shown} --analyze)")
     else:
         lines.append("⚠ sfdisk fehlt (Paket 'fdisk') – Partitionstabelle nicht prüfbar.")
 
-    partitions = device_partitions(dev)
+    partitions = device_partitions_wait(dev)
     lines.append(f"Partitionen: {len(partitions)}")
     for part in partitions:
         parts = [f"/dev/{part['name']}", part["size"]]
@@ -175,18 +264,50 @@ def analyze_device(dev: Path):
     else:
         lines.append("⚠ Ohne Root-Rechte können Dateisysteme nur eingeschränkt geprüft werden.")
 
-    present = sorted(name for name in DEVICE_PACKAGES if shutil.which(name))
-    missing = sorted(name for name in DEVICE_PACKAGES if not shutil.which(name))
-    lines.append("Werkzeuge vorhanden: " + (", ".join(present) if present else "keine"))
-    if missing:
-        lines.append(f"Werkzeuge fehlen: {', '.join(missing)}")
-        lines.append(f"  Nachinstallieren: sudo apt install {' '.join(DEVICE_PACKAGES[m] for m in missing)}")
+    lines.extend(device_tool_lines())
     lines.append("✔ Analyse abgeschlossen – Reparatur immer mit vorherigem Backup.")
     return lines
 
 
-def repair_device(dev: Path, out_dir=None, assume_yes: bool = False, emit=print):
+def analyze_image_file(image: Path):
+    """Untersucht eine Festplatten-Image-Datei ohne Loop-Device (Nur-Lese-Analyse)."""
+    lines = []
+    lines.append(f"Festplatten-Image: {image}")
+    size = image.stat().st_size
+    lines.append(f"Größe: {size:,} Bytes".replace(",", "."))
+    if not shutil.which("sfdisk"):
+        lines.append("⚠ sfdisk fehlt (Paket 'fdisk') – Partitionstabelle nicht prüfbar.")
+        lines.extend(device_tool_lines())
+        return lines
+    result = subprocess.run(["sfdisk", "-d", str(image)],
+                            capture_output=True, text=True)
+    if result.returncode == 0:
+        lines.append("Partitionstabelle: lesbar (sfdisk)")
+        partitions = parse_sfdisk_dump(result.stdout)
+        lines.append(f"Partitionen: {len(partitions)}")
+        for part in partitions:
+            lines.append(f"  - {part['name']}: Start Sektor {part['start']}, "
+                         f"{part['size']} Sektoren, Typ {part['type']}")
+        lines.append("✔ Für Dateisystem-Prüfung und Reparatur im Image wird Root")
+        lines.append("  benötigt (das Image wird dann temporär per Loop-Device")
+        lines.append("  eingebunden: sudo repair-tool repair <image> --yes).")
+    else:
+        reason = ((result.stderr or "") + (result.stdout or "")).strip()
+        lines.append("Partitionstabelle: FEHLER / nicht lesbar")
+        if reason:
+            lines.append("  " + reason.splitlines()[0][:400])
+        lines.append("⚠ Bei einem beschädigten Image ist eine Reparatur über ein")
+        lines.append("  Loop-Gerät möglich (Root vorausgesetzt) – oder ein Reparatur-")
+        lines.append("  versuch der Partitionstabelle mit 'gpart' im Reparatur-Modus.")
+    lines.extend(device_tool_lines())
+    lines.append("✔ Analyse abgeschlossen – die Datei wurde nicht verändert.")
+    return lines
+
+
+def repair_device(dev: Path, out_dir=None, assume_yes: bool = False, emit=print,
+                  backup_name: str = None):
     """Repariert ein Blockgerät. Gibt (exit_code, backup_verzeichnis) zurück."""
+    backup_name = backup_name or dev.name
     if os.geteuid() != 0:
         emit("✘ Die Gerätereparatur benötigt Root-Rechte (Partitionstabelle, fsck).")
         emit(f"  Bitte ausführen:  sudo repair-tool repair {dev} --yes")
@@ -217,7 +338,7 @@ def repair_device(dev: Path, out_dir=None, assume_yes: bool = False, emit=print)
         else Path.home() / "repair-tool-backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
     emit(f"→ Backup nach {backup_dir} …")
-    dump = backup_dir / f"{dev.name}-partitionstabelle.sfdisk"
+    dump = backup_dir / f"{backup_name}-partitionstabelle.sfdisk"
     table_ok = False
     if shutil.which("sfdisk"):
         result = subprocess.run(["sfdisk", "-d", str(dev)],
@@ -227,12 +348,12 @@ def repair_device(dev: Path, out_dir=None, assume_yes: bool = False, emit=print)
         if table_ok:
             emit(f"  ✔ sfdisk-Dump: {dump}")
         else:
-            (backup_dir / f"{dev.name}-sfdisk-fehler.txt").write_text(
+            (backup_dir / f"{backup_name}-sfdisk-fehler.txt").write_text(
                 (result.stderr or "") + (result.stdout or ""))
-            emit(f"  ⚠ Tabelle nicht lesbar – Fehlerbericht: {backup_dir / (dev.name + '-sfdisk-fehler.txt')}")
+            emit(f"  ⚠ Tabelle nicht lesbar – Fehlerbericht: {backup_dir / (backup_name + '-sfdisk-fehler.txt')}")
     else:
         emit("  ⚠ sfdisk fehlt (Paket 'fdisk') – kein Tabellen-Dump möglich.")
-    image = backup_dir / f"{dev.name}-erste-1mib.img"
+    image = backup_dir / f"{backup_name}-erste-1mib.img"
     result = subprocess.run(
         ["dd", f"if={dev}", f"of={image}", "bs=1M", "count=1", "status=none"],
         capture_output=True, text=True,
@@ -247,6 +368,7 @@ def repair_device(dev: Path, out_dir=None, assume_yes: bool = False, emit=print)
     if table_ok:
         emit("→ Partitionstabelle lesbar – Tabelle neu einlesen (partprobe) …")
         subprocess.run(["partprobe", str(dev)], capture_output=True, text=True)
+        subprocess.run(["udevadm", "settle"], capture_output=True, text=True)
     else:
         emit("→ Partitionstabelle defekt/unlesbar – Versuch mit gpart (Heuristik) …")
         if shutil.which("gpart"):
@@ -277,7 +399,7 @@ def repair_device(dev: Path, out_dir=None, assume_yes: bool = False, emit=print)
             emit(f"    sudo apt install testdisk && sudo testdisk {dev}")
 
     emit("→ Dateisysteme prüfen und reparieren …")
-    for part in device_partitions(dev):
+    for part in device_partitions_wait(dev):
         fstype = part["fstype"]
         if not fstype or fstype == "swap":
             continue
@@ -313,6 +435,72 @@ def repair_device(dev: Path, out_dir=None, assume_yes: bool = False, emit=print)
     emit(f"  Backups des ursprünglichen Zustands liegen in {backup_dir}.")
     emit("  Empfehlung: testdisk (interaktiv) ausprobieren.")
     return 1, backup_dir
+
+
+def carve(src: Path, out_dir=None, assume_yes: bool = False, emit=print):
+    """Sucht mit photorec nach wiederherstellbaren Dateien (nur lesend).
+
+    Quelle: Gerät, Partition oder Festplatten-Image.
+    Gibt (exit_code, zielverzeichnis) zurück.
+    """
+    if not shutil.which("photorec"):
+        emit("✘ photorec fehlt – installieren mit: sudo apt install testdisk")
+        return 1, None
+    if not src.exists():
+        emit(f"✘ Quelle nicht gefunden: {src}")
+        return 1, None
+    if is_block_device(src):
+        if os.geteuid() != 0:
+            emit("✘ photorec auf einem Gerät benötigt Root-Rechte.")
+            emit(f"  Bitte ausführen:  sudo repair-tool carve {src} --yes")
+            return 1, None
+        mounted = mounted_mountpoints(src)
+        if mounted:
+            emit(f"⚠ Eingebundene Partitionen: {', '.join(mounted)}")
+            if not (assume_yes or ask("  Aushängen und fortfahren? [j/N] ")):
+                emit("Abgebrochen – es wurde nichts verändert.")
+                return 1, None
+            for target in mounted:
+                subprocess.run(["umount", target], capture_output=True, text=True)
+            if mounted_mountpoints(src):
+                emit("✘ Gerät ist noch eingebunden – bitte zuerst aushängen.")
+                return 1, None
+
+    dest = Path(out_dir).expanduser() if out_dir \
+        else Path.home() / "repair-tool-recovered"
+    dest.mkdir(parents=True, exist_ok=True)
+    emit(f"→ photorec durchsucht {src} nach wiederherstellbaren Dateien …")
+    emit("  (Nur lesend – die Quelle wird nicht verändert. Das kann bei")
+    emit("   großen Quellen längere Zeit dauern.)")
+    emit(f"→ Gefundene Dateien landen in {dest} (Unterverzeichnisse recup_dir.*).")
+    recovered_dirs = []
+    result = None
+    for commands in (["search"], ["wholespace", "search"],
+                     ["fileopt,everything,enable", "search"]):
+        result = subprocess.Popen(
+            ["photorec", "/log", "/d", f"{dest}{os.sep}", "/cmd", str(src)]
+            + commands,
+            stdin=subprocess.PIPE,
+        )
+        try:
+            code = result.wait()
+        finally:
+            if result.stdin and not result.stdin.closed:
+                result.stdin.close()
+        recovered_dirs = sorted(dest.glob("recup_dir*"))
+        if recovered_dirs:
+            break
+        emit(f"  photorec-Modus „{','.join(commands)}” ohne Fund – nächster Versuch …")
+    if code == 0 and recovered_dirs:
+        total = sum(1 for _ in dest.rglob("*") if _.is_file())
+        emit(f"✔ Datenrettung beendet – {total} Dateien in {dest}")
+        emit("  Tipp: Gerettete Dateien haben keine Originalnamen – unter")
+        emit("  recup_dir.* liegen sie sortiert nach Dateityp.")
+        return 0, dest
+    emit(f"✘ photorec wurde ohne Ergebnis beendet (Code {code}).")
+    emit("  Für mehr Kontrolle (Dateitypen, einzelne Partitionen):")
+    emit(f"    photorec {src}")
+    return 1, dest
 
 DEFAULT_SUFFIX = {"image": ".png", "pdf": ".pdf", "media": ".mp4", "zip": ".zip"}
 
@@ -544,6 +732,14 @@ def cli(argv) -> int:
                           help="Nur analysieren, nichts schreiben")
     p_repair.add_argument("--yes", action="store_true",
                           help="Rückfragen automatisch bestätigen")
+    p_carve = sub.add_parser(
+        "carve", help="Datenrettung: gelöschte Dateien mit photorec suchen")
+    p_carve.add_argument("source",
+                         help="Gerät, Partition oder Festplatten-Image (.img, .dd, .raw)")
+    p_carve.add_argument("--out", default=None,
+                         help="Zielordner für gerettete Dateien")
+    p_carve.add_argument("--yes", action="store_true",
+                         help="Rückfragen automatisch bestätigen")
     args = parser.parse_args(argv)
 
     if args.command == "repair":
@@ -555,6 +751,30 @@ def cli(argv) -> int:
                 return 0
             code, _ = repair_device(path, args.out, assume_yes=args.yes)
             return code
+        if is_disk_image(path):
+            loop = None
+            try:
+                if os.geteuid() == 0 and shutil.which("losetup"):
+                    loop = attach_image(path)
+                if loop:
+                    for line in analyze_device(Path(loop), label=str(path)):
+                        print(line)
+                    if args.analyze:
+                        return 0
+                    code, _ = repair_device(Path(loop), args.out,
+                                            assume_yes=args.yes, backup_name=path.name)
+                    return code
+                for line in analyze_image_file(path):
+                    print(line)
+                if args.analyze:
+                    return 0
+                print("✘ Die Reparatur eines Images benötigt Root-Rechte")
+                print("  (das Image wird dazu temporär als Loop-Gerät eingebunden).")
+                print(f"  Bitte ausführen:  sudo repair-tool repair {path} --yes")
+                return 1
+            finally:
+                if loop:
+                    detach_image(loop)
         if not path.is_file():
             print(f"✘ Datei nicht gefunden: {path}")
             return 1
@@ -563,6 +783,10 @@ def cli(argv) -> int:
         if args.analyze:
             return 0
         code, _ = repair(path, args.out, assume_yes=args.yes)
+        return code
+    if args.command == "carve":
+        path = Path(args.source).expanduser()
+        code, _ = carve(path, args.out, assume_yes=args.yes)
         return code
     if args.command == "gui":
         run_gui()
@@ -586,6 +810,7 @@ def run_gui():
             self.proc = None
             self.current_file = None
             self.is_device = False
+            self.running_carve = False
             self.result_file = None
 
             root.title("Repair Tool – unleserliche Dateien reparieren")
@@ -627,13 +852,19 @@ def run_gui():
                 command=lambda: self.start(False),
             )
             self.repair_button.pack(fill="x", pady=2)
+            self.carve_button = ttk.Button(
+                panel, text="🧩 Datenrettung (photorec) …", width=34,
+                state="disabled", command=self.start_carve,
+            )
+            self.carve_button.pack(fill="x", pady=2)
             self.open_button = ttk.Button(
                 panel, text="📁 Ergebnisordner öffnen", width=34, state="disabled",
                 command=self.open_result,
             )
             self.open_button.pack(fill="x", pady=2)
             self.action_buttons = [self.choose_button, self.device_button,
-                                   self.repair_button, self.update_button]
+                                   self.repair_button, self.carve_button,
+                                   self.update_button]
 
             log_frame = ttk.LabelFrame(body, text="Protokoll", padding=5)
             log_frame.pack(side="right", fill="both", expand=True)
@@ -649,6 +880,8 @@ def run_gui():
             ttk.Label(bottom, textvariable=self.status_var, relief="sunken",
                       anchor="w", padding=(6, 3)).pack(side="left", fill="x",
                                                        expand=True, padx=(0, 8))
+            self.progress = ttk.Progressbar(bottom, mode="indeterminate", length=160)
+            self.progress.pack(side="right", padx=(0, 8), pady=4)
             ttk.Button(bottom, text="✕ Beenden", command=self.on_close).pack(
                 side="right", padx=6, pady=4
             )
@@ -667,6 +900,23 @@ def run_gui():
             for button in self.action_buttons:
                 button.configure(state=state)
             self.status_var.set(status)
+            if busy:
+                self.progress.configure(mode="indeterminate", value=0)
+                self.progress.start(12)
+            else:
+                self.progress.stop()
+                self.progress.configure(value=0)
+
+        def set_step(self, label, index, total):
+            self.status_var.set(f"{label} ({index}/{total})")
+            self.progress.stop()
+            self.progress.configure(mode="indeterminate", value=0)
+            self.progress.start(12)
+
+        def set_progress(self, percent):
+            self.progress.stop()
+            self.progress.configure(mode="determinate", maximum=100,
+                                    value=percent)
 
         def choose_file(self):
             path = filedialog.askopenfilename(
@@ -675,11 +925,15 @@ def run_gui():
             if not path:
                 return
             self.current_file = Path(path)
-            self.is_device = False
+            self.is_device = is_disk_image(self.current_file)
+            self.running_carve = False
             self.result_file = None
             self.open_button.configure(state="disabled")
-            self.file_var.set(path)
+            self.file_var.set(
+                f"{path} (Festplatten-Image)" if self.is_device else path
+            )
             self.repair_button.configure(state="normal")
+            self.carve_button.configure(state="normal")
             self.start(analyze_only=True)
 
         def choose_device(self):
@@ -738,19 +992,67 @@ def run_gui():
             self.open_button.configure(state="disabled")
             self.file_var.set(f"{device} (Gerät)")
             self.repair_button.configure(state="normal")
+            self.carve_button.configure(state="normal")
             self.start(analyze_only=True)
 
         def device_backup_dir(self):
             return Path.home() / "repair-tool-backups"
 
+        def recovered_dir(self):
+            return Path.home() / "repair-tool-recovered"
+
         def privilege_helper(self):
             return shutil.which("pkexec") or shutil.which("sudo")
+
+        def start_carve(self):
+            if not self.current_file:
+                messagebox.showinfo(
+                    "Keine Quelle",
+                    "Bitte zuerst eine Datei, ein Image oder ein Gerät wählen.",
+                )
+                return
+            if self.proc and self.proc.poll() is None:
+                messagebox.showwarning("Läuft bereits", "Es läuft bereits eine Aktion.")
+                return
+            dest = self.recovered_dir()
+            command = [sys.executable, str(script), "carve",
+                       str(self.current_file), "--out", str(dest), "--yes"]
+            if self.is_device and is_block_device(self.current_file):
+                if not messagebox.askyesno(
+                    "Datenrettung",
+                    f"photorec durchsucht {self.current_file} vollständig nach "
+                    "wiederherstellbaren Dateien.\n\n"
+                    f"Ergebnisse landen in {dest}.\n\nFortfahren?",
+                ):
+                    return
+                privilege = self.privilege_helper()
+                if not privilege:
+                    messagebox.showerror(
+                        "Fehler",
+                        "Weder pkexec noch sudo verfügbar.\n\n"
+                        "Bitte manuell im Terminal ausführen:\n\n"
+                        f"sudo repair-tool carve {self.current_file}",
+                    )
+                    return
+                command = [privilege] + command
+            self.running_carve = True
+            self.running_analyze = False
+            self.set_busy(True, "Datenrettung läuft (photorec) …")
+            self.log("\n" + "─" * 56 + "\n")
+            threading.Thread(
+                target=self.worker,
+                args=([(f"Datenrettung (photorec): {self.current_file.name} …",
+                        command)],),
+                daemon=True,
+            ).start()
 
         def start(self, analyze_only):
             if self.proc and self.proc.poll() is None:
                 messagebox.showwarning("Läuft bereits", "Es läuft bereits eine Aktion.")
                 return
+            self.running_carve = False
             steps = []
+            target_name = self.current_file.name if self.current_file else ""
             if analyze_only:
                 command = [sys.executable, str(script), "repair",
                            str(self.current_file), "--analyze"]
@@ -758,7 +1060,7 @@ def run_gui():
                     privilege = self.privilege_helper()
                     if privilege:
                         command = [privilege] + command
-                steps.append(command)
+                steps.append((f"Analysiere {target_name} …", command))
             elif self.is_device:
                 if not messagebox.askyesno(
                     "Gerät reparieren",
@@ -778,9 +1080,12 @@ def run_gui():
                         f"sudo repair-tool repair {self.current_file} --yes",
                     )
                     return
-                steps.append([privilege, sys.executable, str(script), "repair",
-                              str(self.current_file), "--yes",
-                              "--out", str(self.device_backup_dir())])
+                steps.append((
+                    f"Repariere Gerät {self.current_file} …",
+                    [privilege, sys.executable, str(script), "repair",
+                     str(self.current_file), "--yes",
+                     "--out", str(self.device_backup_dir())],
+                ))
             else:
                 package = self.missing_package(self.current_file)
                 if package:
@@ -798,16 +1103,18 @@ def run_gui():
                             f"sudo apt install {package}"
                         )
                         return
-                    steps.append([sudo, "apt-get", "install", "-y", package])
-                steps.append([sys.executable, str(script), "repair",
-                              str(self.current_file), "--yes"])
+                    steps.append((f"Installiere {package} …",
+                                  [sudo, "apt-get", "install", "-y", package]))
+                steps.append((f"Repariere {target_name} …",
+                              [sys.executable, str(script), "repair",
+                               str(self.current_file), "--yes"]))
             self.running_analyze = analyze_only
             self.set_busy(True, "Läuft …")
             self.log("\n" + "─" * 56 + "\n")
             threading.Thread(target=self.worker, args=(steps,), daemon=True).start()
 
         def missing_package(self, path):
-            if is_block_device(path):
+            if is_block_device(path) or is_disk_image(path):
                 for tool in ("sfdisk", "fsck.fat", "e2fsck"):
                     if not shutil.which(tool):
                         return DEVICE_PACKAGES[tool]
@@ -823,16 +1130,25 @@ def run_gui():
 
         def worker(self, steps):
             failed = False
-            for step in steps:
+            total = len(steps)
+            for index, (label, step) in enumerate(steps, 1):
+                self.queue.put(("STEP", label, index, total))
                 self.proc = subprocess.Popen(
                     step, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, bufsize=1,
                 )
                 for line in self.proc.stdout:
-                    self.queue.put(line)
+                    clean = sanitize_output(line)
+                    if clean.strip():
+                        self.queue.put(clean)
+                    percent = progress_from_output(line)
+                    if percent is not None:
+                        self.queue.put(("PROGRESS", percent))
                 code = self.proc.wait()
                 if code != 0:
-                    self.queue.put(f"\n(Schritt beendet mit Exit-Code {code})\n")
+                    self.queue.put(
+                        f"\n(Schritt beendet mit Exit-Code {code})\n"
+                    )
                     failed = True
                     break
             self.queue.put(("DONE", failed))
@@ -842,11 +1158,15 @@ def run_gui():
                 while True:
                     item = self.queue.get_nowait()
                     if isinstance(item, tuple):
-                        tag, value = item
+                        tag, value = item[0], item[1]
                         if tag == "DONE":
                             self.finish(value)
                         elif tag == "UPDATE_DONE":
                             self.finish_update(value)
+                        elif tag == "STEP":
+                            self.set_step(item[1], item[2], item[3])
+                        elif tag == "PROGRESS":
+                            self.set_progress(item[1])
                     else:
                         self.log(item)
             except queue.Empty:
@@ -858,6 +1178,14 @@ def run_gui():
                 self.status_var.set("Fehler – Details im Protokoll")
             elif self.running_analyze:
                 self.status_var.set("Analyse abgeschlossen")
+            elif self.running_carve:
+                dest = self.recovered_dir()
+                if dest.is_dir() and any(dest.iterdir()):
+                    self.result_file = dest
+                    self.open_button.configure(state="normal")
+                    self.status_var.set(f"Datenrettung beendet – {dest}")
+                else:
+                    self.status_var.set("Beendet – keine Dateien gefunden")
             elif self.is_device:
                 backup_dir = self.device_backup_dir()
                 if backup_dir.is_dir() and any(backup_dir.iterdir()):
@@ -881,7 +1209,9 @@ def run_gui():
 
         def open_result(self):
             if self.result_file:
-                target = self.result_file if self.is_device else self.result_file.parent
+                target = self.result_file \
+                    if (self.is_device or self.result_file.is_dir()) \
+                    else self.result_file.parent
                 opener = shutil.which("xdg-open")
                 if opener:
                     subprocess.Popen([opener, str(target)])
