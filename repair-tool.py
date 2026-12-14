@@ -435,21 +435,26 @@ def carve(src: Path, out_dir=None, assume_yes: bool = False, emit=print):
         else Path.home() / "repair-tool-recovered"
     dest.mkdir(parents=True, exist_ok=True)
     emit(f"→ photorec durchsucht {src} nach wiederherstellbaren Dateien …")
-    emit(f"  (Nur lesend – die Quelle wird nicht verändert. Das kann bei")
-    emit(f"   großen Quellen längere Zeit dauern.)")
+    emit("  (Nur lesend – die Quelle wird nicht verändert. Das kann bei")
+    emit("   großen Quellen längere Zeit dauern.)")
     emit(f"→ Gefundene Dateien landen in {dest} (Unterverzeichnisse rec_up*).")
-    result = subprocess.run(
-        ["photorec", "/d", str(dest), "/cmd", str(src), "whole,search"],
-    )
-    recovered_dirs = sorted(dest.glob("rec_up*"))
+    recovered_dirs = []
+    result = None
+    for commands in (["none", "search"], ["whole", "search"], ["search"]):
+        result = subprocess.run(
+            ["photorec", "/d", str(dest), "/cmd", str(src)] + commands,
+        )
+        recovered_dirs = sorted(dest.glob("rec_up*"))
+        if recovered_dirs:
+            break
+        emit(f"  photorec-Modus „{','.join(commands)}” ohne Fund – nächster Versuch …")
     if result.returncode == 0 and recovered_dirs:
         total = sum(1 for _ in dest.rglob("*") if _.is_file())
         emit(f"✔ Datenrettung beendet – {total} Dateien in {dest}")
         emit("  Tipp: Gerettete Dateien haben keine Originalnamen – unter")
         emit("  rec_up* liegen sie sortiert nach Dateityp.")
         return 0, dest
-    emit("✘ photorec wurde ohne Ergebnis beendet (Code "
-         f"{result.returncode}).")
+    emit(f"✘ photorec wurde ohne Ergebnis beendet (Code {result.returncode}).")
     emit("  Für mehr Kontrolle (Dateitypen, einzelne Partitionen):")
     emit(f"    photorec {src}")
     return 1, dest
