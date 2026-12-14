@@ -78,6 +78,9 @@ jobs:
             echo "=== MODE=$CMD FILES=$(find /tmp/rec-test -type f 2>/dev/null | wc -l)"
             sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/pr.log | grep -v '^[[:space:]]*$' | tail -8
           done
+          echo "=== photorec-Strings (Kommandowörter) ==="
+          strings "$(which photorec)" | grep -iE "^(search|whole|none|fileopt|inter|everything|enable|disable|options|return|quit|nohint|ext2|fat|ntfs|wholespace|free)$" | sort -u
+          dpkg -L testdisk 2>/dev/null | grep -iE "html|doc" | head -10
           test -n "$(find /tmp/recovered -name '*.png' -print -quit)"
 
   install:
