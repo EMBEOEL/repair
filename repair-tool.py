@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 VERSION = "1.2.0"
@@ -80,6 +81,18 @@ def device_partitions(dev: Path):
                 "label": child.get("label") or "",
                 "mount": child.get("mountpoint") or "",
             })
+    return partitions
+
+
+def device_partitions_wait(dev: Path, attempts: int = 5, delay: float = 0.4):
+    """device_partitions mit Wiederholung – nach partprobe/losetup kann der
+    Kernel die Partitionen kurzzeitig noch nicht liefern."""
+    partitions = []
+    for _ in range(attempts):
+        partitions = device_partitions_wait(dev)
+        if partitions:
+            return partitions
+        time.sleep(delay)
     return partitions
 
 
@@ -196,7 +209,7 @@ def analyze_device(dev: Path, label: str = None):
     else:
         lines.append("⚠ sfdisk fehlt (Paket 'fdisk') – Partitionstabelle nicht prüfbar.")
 
-    partitions = device_partitions(dev)
+    partitions = device_partitions_wait(dev)
     lines.append(f"Partitionen: {len(partitions)}")
     for part in partitions:
         parts = [f"/dev/{part['name']}", part["size"]]
@@ -334,6 +347,7 @@ def repair_device(dev: Path, out_dir=None, assume_yes: bool = False, emit=print,
     if table_ok:
         emit("→ Partitionstabelle lesbar – Tabelle neu einlesen (partprobe) …")
         subprocess.run(["partprobe", str(dev)], capture_output=True, text=True)
+        subprocess.run(["udevadm", "settle"], capture_output=True, text=True)
     else:
         emit("→ Partitionstabelle defekt/unlesbar – Versuch mit gpart (Heuristik) …")
         if shutil.which("gpart"):
@@ -364,7 +378,7 @@ def repair_device(dev: Path, out_dir=None, assume_yes: bool = False, emit=print,
             emit(f"    sudo apt install testdisk && sudo testdisk {dev}")
 
     emit("→ Dateisysteme prüfen und reparieren …")
-    for part in device_partitions(dev):
+    for part in device_partitions_wait(dev):
         fstype = part["fstype"]
         if not fstype or fstype == "swap":
             continue
