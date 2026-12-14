@@ -72,11 +72,11 @@ jobs:
           PY
           python3 repair-tool.py carve /tmp/carve-src.img --out /tmp/recovered --yes || true
 
-          for CMD in "none,search" "whole,search" "search" "fileopt,everything,enable,search" "fileopt,everything,enable,whole,search" "whole,fileopt,everything,enable,search"; do
+          for CMD in "fileopt,everything,enable,search" "search" "whole,search" "none,search"; do
             rm -rf /tmp/rec-test
-            photorec /d /tmp/rec-test /cmd /tmp/carve-src.img "$CMD" > /tmp/pr.log 2>&1 || true
+            sleep 15 | photorec /d /tmp/rec-test /cmd /tmp/carve-src.img "$CMD" > /tmp/pr.log 2>&1 || true
             echo "=== MODE=$CMD FILES=$(find /tmp/rec-test -type f 2>/dev/null | wc -l)"
-            sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/pr.log | grep -v '^[[:space:]]*$' | tail -6
+            sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/pr.log | grep -v '^[[:space:]]*$' | tail -8
           done
           test -n "$(find /tmp/recovered -name '*.png' -print -quit)"
 
