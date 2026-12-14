@@ -48,7 +48,7 @@ repair-tool carve /dev/sdb                # vom Stick
 repair-tool carve backup.img --out ~/Rettung   # aus einem Image
 ```
 
-In der GUI über **„🔌 USB-Stick / Laufwerk …"**, das Öffnen einer `.img`-Datei oder **„🧩 Datenrettung (photorec) …"**.
+In der GUI über **„🔌 USB-Stick / Laufwerk …"**, das Öffnen einer `.img`-Datei oder **„🧩 Datenrettung (photorec) …"**. Während einer Aktion zeigt die GUI unten den aktuellen Schritt und einen Fortschrittsbalken – bei der Datenrettung mit Prozentanzeige aus photorecs Sektorzähler.
 
 ## USB-Sticks und Laufwerke
 

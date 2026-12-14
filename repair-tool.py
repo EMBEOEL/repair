@@ -12,6 +12,7 @@ bei Geräten wird vor jedem Eingriff ein Backup der Partitionstabelle erstellt.
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -19,7 +20,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 IMAGE_EXTS = {"jpg", "jpeg", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "avif"}
 MEDIA_EXTS = {"mp4", "mkv", "mov", "avi", "webm", "mp3", "flac", "ogg", "wav", "m4a", "aac"}
@@ -58,6 +59,26 @@ def is_block_device(path: Path) -> bool:
 
 def is_disk_image(path: Path) -> bool:
     return path.is_file() and path.suffix.lower().lstrip(".") in DISK_IMAGE_EXTS
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b[()][0-9A-B]|\x1b[=>]|[\x00-\x08\x0b-\x1f]")
+SECTOR_RE = re.compile(r"Reading sector\s+(\d+)/(\d+)")
+
+
+def sanitize_output(line: str):
+    """Entfernt Terminal-Steuerzeichen (z. B. von photorec) aus einer Zeile."""
+    return ANSI_RE.sub("", line)
+
+
+def progress_from_output(line: str):
+    """Liefert den Fortschritt in Prozent aus photorecs 'Reading sector X/Y'."""
+    match = SECTOR_RE.search(line)
+    if not match:
+        return None
+    done, total = int(match.group(1)), int(match.group(2))
+    if total <= 0:
+        return None
+    return min(100.0, 100.0 * done / total)
 
 
 def device_partitions(dev: Path):
@@ -859,6 +880,8 @@ def run_gui():
             ttk.Label(bottom, textvariable=self.status_var, relief="sunken",
                       anchor="w", padding=(6, 3)).pack(side="left", fill="x",
                                                        expand=True, padx=(0, 8))
+            self.progress = ttk.Progressbar(bottom, mode="indeterminate", length=160)
+            self.progress.pack(side="right", padx=(0, 8), pady=4)
             ttk.Button(bottom, text="✕ Beenden", command=self.on_close).pack(
                 side="right", padx=6, pady=4
             )
@@ -877,6 +900,23 @@ def run_gui():
             for button in self.action_buttons:
                 button.configure(state=state)
             self.status_var.set(status)
+            if busy:
+                self.progress.configure(mode="indeterminate", value=0)
+                self.progress.start(12)
+            else:
+                self.progress.stop()
+                self.progress.configure(value=0)
+
+        def set_step(self, label, index, total):
+            self.status_var.set(f"{label} ({index}/{total})")
+            self.progress.stop()
+            self.progress.configure(mode="indeterminate", value=0)
+            self.progress.start(12)
+
+        def set_progress(self, percent):
+            self.progress.stop()
+            self.progress.configure(mode="determinate", maximum=100,
+                                    value=percent)
 
         def choose_file(self):
             path = filedialog.askopenfilename(
@@ -999,7 +1039,12 @@ def run_gui():
             self.running_analyze = False
             self.set_busy(True, "Datenrettung läuft (photorec) …")
             self.log("\n" + "─" * 56 + "\n")
-            threading.Thread(target=self.worker, args=([command],), daemon=True).start()
+            threading.Thread(
+                target=self.worker,
+                args=([(f"Datenrettung (photorec): {self.current_file.name} …",
+                        command)],),
+                daemon=True,
+            ).start()
 
         def start(self, analyze_only):
             if self.proc and self.proc.poll() is None:
@@ -1007,6 +1052,7 @@ def run_gui():
                 return
             self.running_carve = False
             steps = []
+            target_name = self.current_file.name if self.current_file else ""
             if analyze_only:
                 command = [sys.executable, str(script), "repair",
                            str(self.current_file), "--analyze"]
@@ -1014,7 +1060,7 @@ def run_gui():
                     privilege = self.privilege_helper()
                     if privilege:
                         command = [privilege] + command
-                steps.append(command)
+                steps.append((f"Analysiere {target_name} …", command))
             elif self.is_device:
                 if not messagebox.askyesno(
                     "Gerät reparieren",
@@ -1034,9 +1080,12 @@ def run_gui():
                         f"sudo repair-tool repair {self.current_file} --yes",
                     )
                     return
-                steps.append([privilege, sys.executable, str(script), "repair",
-                              str(self.current_file), "--yes",
-                              "--out", str(self.device_backup_dir())])
+                steps.append((
+                    f"Repariere Gerät {self.current_file} …",
+                    [privilege, sys.executable, str(script), "repair",
+                     str(self.current_file), "--yes",
+                     "--out", str(self.device_backup_dir())],
+                ))
             else:
                 package = self.missing_package(self.current_file)
                 if package:
@@ -1054,9 +1103,11 @@ def run_gui():
                             f"sudo apt install {package}"
                         )
                         return
-                    steps.append([sudo, "apt-get", "install", "-y", package])
-                steps.append([sys.executable, str(script), "repair",
-                              str(self.current_file), "--yes"])
+                    steps.append((f"Installiere {package} …",
+                                  [sudo, "apt-get", "install", "-y", package]))
+                steps.append((f"Repariere {target_name} …",
+                              [sys.executable, str(script), "repair",
+                               str(self.current_file), "--yes"]))
             self.running_analyze = analyze_only
             self.set_busy(True, "Läuft …")
             self.log("\n" + "─" * 56 + "\n")
@@ -1079,16 +1130,25 @@ def run_gui():
 
         def worker(self, steps):
             failed = False
-            for step in steps:
+            total = len(steps)
+            for index, (label, step) in enumerate(steps, 1):
+                self.queue.put(("STEP", label, index, total))
                 self.proc = subprocess.Popen(
                     step, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, bufsize=1,
                 )
                 for line in self.proc.stdout:
-                    self.queue.put(line)
+                    clean = sanitize_output(line)
+                    if clean.strip():
+                        self.queue.put(clean)
+                    percent = progress_from_output(line)
+                    if percent is not None:
+                        self.queue.put(("PROGRESS", percent))
                 code = self.proc.wait()
                 if code != 0:
-                    self.queue.put(f"\n(Schritt beendet mit Exit-Code {code})\n")
+                    self.queue.put(
+                        f"\n(Schritt beendet mit Exit-Code {code})\n"
+                    )
                     failed = True
                     break
             self.queue.put(("DONE", failed))
@@ -1098,11 +1158,15 @@ def run_gui():
                 while True:
                     item = self.queue.get_nowait()
                     if isinstance(item, tuple):
-                        tag, value = item
+                        tag, value = item[0], item[1]
                         if tag == "DONE":
                             self.finish(value)
                         elif tag == "UPDATE_DONE":
                             self.finish_update(value)
+                        elif tag == "STEP":
+                            self.set_step(item[1], item[2], item[3])
+                        elif tag == "PROGRESS":
+                            self.set_progress(item[1])
                     else:
                         self.log(item)
             except queue.Empty:
