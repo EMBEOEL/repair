@@ -25,7 +25,7 @@ cd repair
 ./install.sh
 ```
 
-Danach: **Anwendungsmenü → „Repair Tool"** (ohne `sudo` wird benutzerweit nach `~/.local` installiert, mit `sudo` systemweit). Deinstallation: `./install.sh --uninstall`.
+Danach: **Anwendungsmenü → „Repair Tool"** (ohne `sudo` wird benutzerweit nach `~/.local` installiert, mit `sudo` systemweit). **Eigener Speicherort:** `./install.sh --dir ~/repair-app` – die App landet dann im gewählten Ordner, Menüeintrag und Update-Button funktionieren genauso. Deinstallation: `./install.sh --uninstall` (eigene Ordner wählbarer Installationen löscht es nicht – das bleibt dir überlassen).
 
 ## Nutzung
 
