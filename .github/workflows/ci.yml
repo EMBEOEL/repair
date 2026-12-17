@@ -36,6 +36,8 @@ jobs:
 
       - name: Ordner-Stapelverarbeitung testen
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq imagemagick
           mkdir -p /tmp/fotos/unterordner
           python3 - <<'PY'
           import struct, zlib
