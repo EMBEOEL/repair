@@ -12,6 +12,7 @@ Analysiert und repariert **unleserliche Dateien** – Bilder, PDF, Video/Audio u
 | ZIP/Office | ZIP, DOCX, XLSX, PPTX, ODT, ODS, ODP, JAR, APK | `zip -FF` |
 | USB-Stick/Laufwerk | Blockgeräte (`/dev/sdX`, `/dev/mmcblkX`, …) | Backup der Partitionstabelle; bei defekter Tabelle `gpart`, Dateisysteme mit `fsck` (FAT, exFAT, ext, NTFS) |
 | Festplatten-Images | `.img`, `.dd`, `.raw`, `.dsk` | Analyse mit `sfdisk`; Reparatur per temporärem Loop-Gerät (`losetup`), als wäre es ein echtes Gerät |
+| Ordner (Stapel) | beliebige Ordner, inkl. eingebundener Cloud-Laufwerke | Alle unterstützten Dateien im Stapel reparieren, pro Datei eine `*_repaired.*`-Kopie |
 | Datenrettung | Geräte, Partitionen, Images | `photorec` durchsucht die Quelle lesend nach gelöschten/gelöschten Dateifragmenten |
 
 > Ehrlicher Hinweis: Bei schwer physisch beschädigten Dateien (z. B. abgerissene Dateienden) kann meist nur ein Teil der Daten gerettet werden. Das Tool sagt dir ehrlich, was möglich ist.
@@ -43,12 +44,24 @@ sudo repair-tool repair /dev/sdb --yes  # Reparatur mit Root-Rechten
 repair-tool repair backup.img --analyze           # Analyse auch ohne Root
 sudo repair-tool repair backup.img --yes          # Reparatur (per Loop-Gerät)
 
+# Ordner im Stapel reparieren (auch Cloud-Laufwerke):
+repair-tool repair ~/Bilder --analyze   # Zusammenfassung, was reparierbar ist
+repair-tool repair ~/Bilder --yes       # alle Dateien reparieren
+repair-tool repair ~/Bilder -r --yes    # Unterordner einbeziehen
+
 # Datenrettung (gelöschte Dateien, nur lesend):
 repair-tool carve /dev/sdb                # vom Stick
 repair-tool carve backup.img --out ~/Rettung   # aus einem Image
 ```
 
 In der GUI über **„🔌 USB-Stick / Laufwerk …"**, das Öffnen einer `.img`-Datei oder **„🧩 Datenrettung (photorec) …"**. Während einer Aktion zeigt die GUI unten den aktuellen Schritt und einen Fortschrittsbalken – bei der Datenrettung mit Prozentanzeige aus photorecs Sektorzähler.
+
+## Ordner und Cloud-Laufwerke
+
+- `repair-tool repair <ordner>` repariert **alle unterstützten Dateien eines Ordners** im Stapel – für jede Datei entsteht eine Kopie `*_repaired.*`, Originale bleiben unverändert. Ergebnisse bereits reparierter Dateien (`*_repaired.*`) werden übersprungen.
+- Mit `-r`/`--recursive` werden **Unterordner** einbezogen; `--analyze` zeigt vorher eine Zusammenfassung (Anzahl pro Kategorie).
+- **Cloud-Laufwerke** funktionieren, sobald sie als Ordner ins Dateisystem eingebunden sind – z. B. GNOME Online Accounts (Google Drive/Nextcloud/Microsoft 365), der Dropbox-/Nextcloud-Desktop-Client oder ein `rclone mount`/`davfs2`. Im Datei-Dialog einfach den eingebundenen Ordner wählen.
+- Ehrlicher Hinweis: Direkte Cloud-APIs (Anmeldung pro Anbieter) sind nicht eingebunden – das Tool arbeitet auf dem lokalen Dateisystem, synchronisierte Kopien landen automatisch wieder in der Cloud.
 
 ## USB-Sticks und Laufwerke
 

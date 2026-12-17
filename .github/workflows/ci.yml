@@ -34,6 +34,26 @@ jobs:
           echo "Test" > /tmp/test.txt
           python3 repair-tool.py repair /tmp/test.txt --analyze
 
+      - name: Ordner-Stapelverarbeitung testen
+        run: |
+          mkdir -p /tmp/fotos/unterordner
+          python3 - <<'PY'
+          import struct, zlib
+          def chunk(t, data):
+              return struct.pack('>I', len(data)) + t + data + struct.pack('>I', zlib.crc32(t + data) & 0xffffffff)
+          ihdr = struct.pack('>IIBBBBB', 4, 4, 8, 2, 0, 0, 0)
+          raw = b''.join(b'\x00' + b'\xff\x00\x00' * 4 for _ in range(4))
+          png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+          open('/tmp/fotos/a.png', 'wb').write(png)
+          open('/tmp/fotos/unterordner/b.png', 'wb').write(png)
+          open('/tmp/fotos/notiz.txt', 'w').write('kein Bild')
+          PY
+          python3 repair-tool.py repair /tmp/fotos --analyze -r
+          python3 repair-tool.py repair /tmp/fotos -r --yes
+          test -f /tmp/fotos/a_repaired.png
+          test -f /tmp/fotos/unterordner/b_repaired.png
+          test ! -e /tmp/fotos/notiz_repaired.txt
+
   device-smoke:
     runs-on: ubuntu-latest
     steps:
