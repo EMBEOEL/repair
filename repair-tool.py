@@ -2,7 +2,8 @@
 """Repair Tool – unleserliche Dateien analysieren und reparieren.
 
 Unterstützt: Bilder (JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC, AVIF),
-PDF, Video/Audio und ZIP/Office-Archive – sowie USB-Sticks, Laufwerke
+PDF, Video/Audio und ZIP/Office-Archive – einzeln oder als ganzer Ordner
+(auch eingebundene Cloud-Laufwerke) – sowie USB-Sticks, Laufwerke
 (Partitionstabelle und Dateisysteme, auch exFAT) und Festplatten-Images
 (.img, .dd, .raw). Datenrettung mit photorec (`carve`).
 Das Original bleibt dabei immer unverändert – repariert wird in eine Kopie,
@@ -20,7 +21,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 IMAGE_EXTS = {"jpg", "jpeg", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "avif"}
 MEDIA_EXTS = {"mp4", "mkv", "mov", "avi", "webm", "mp3", "flac", "ogg", "wav", "m4a", "aac"}
@@ -79,6 +80,103 @@ def progress_from_output(line: str):
     if total <= 0:
         return None
     return min(100.0, 100.0 * done / total)
+
+
+FOLDER_RE = re.compile(r"^\[(\d+)/(\d+)\]\s+(.*)")
+
+
+def category_of(path: Path):
+    mime, _ = file_info(path)
+    return detect_category(path, mime)
+
+
+def iter_supported_files(folder: Path, recursive: bool = False):
+    """Liefert reparierbare Dateien eines Ordners (überspringt Ergebnisse
+    vorheriger Reparaturen und Festplatten-Images)."""
+    pattern = "**/*" if recursive else "*"
+    for path in sorted(folder.glob(pattern)):
+        if not path.is_file() or path.is_symlink():
+            continue
+        if "_repaired" in path.stem:
+            continue
+        if is_disk_image(path):
+            continue
+        if category_of(path):
+            yield path
+
+
+def analyze_folder(folder: Path, recursive: bool = False):
+    """Fasst zusammen, welche Dateien in einem Ordner reparierbar sind."""
+    lines = []
+    lines.append(f"Ordner: {folder}")
+    files = list(iter_supported_files(folder, recursive))
+    scope = "inkl. Unterordner" if recursive else "ohne Unterordner"
+    lines.append(f"Unterstützte Dateien: {len(files)} ({scope})")
+    counts = {}
+    for path in files:
+        counts[category_of(path)] = counts.get(category_of(path), 0) + 1
+    for cat in sorted(counts):
+        lines.append(f"  - {CATEGORY_LABEL[cat]}: {counts[cat]}")
+    images = sum(1 for _ in folder.glob("**/*" if recursive else "*")
+                 if _.is_file() and is_disk_image(_))
+    if images:
+        lines.append(f"  - Festplatten-Images: {images} (bitte einzeln über den")
+        lines.append("    Geräte-/Image-Modus reparieren, nicht im Stapel)")
+    shown = files[:15]
+    for path in shown:
+        lines.append(f"  • {path.name}")
+    if len(files) > len(shown):
+        lines.append(f"  … und {len(files) - len(shown)} weitere")
+    if not files:
+        lines.append("⚠ Keine unterstützten Dateien gefunden.")
+        lines.append("  Unterstützt: Bilder, PDF, Video/Audio, ZIP/Office-Archive.")
+    lines.append("✔ Analyse abgeschlossen – die Reparatur erstellt pro Datei eine")
+    lines.append("  Kopie *_repaired.* neben dem Original.")
+    return lines
+
+
+def repair_folder(folder: Path, out_dir=None, recursive: bool = False,
+                  assume_yes: bool = False, emit=print):
+    """Repariert alle unterstützten Dateien eines Ordners im Stapel.
+    Gibt (exit_code, zielordner) zurück."""
+    files = list(iter_supported_files(folder, recursive))
+    if not files:
+        emit("✘ Keine unterstützten Dateien im Ordner gefunden.")
+        return 1, None
+    missing = set()
+    for path in files:
+        tool, package = tool_for(category_of(path))
+        tool_bin = magick_bin() if tool == "magick" else shutil.which(tool)
+        if not tool_bin:
+            missing.add(package)
+    if missing:
+        emit(f"⚠ Fehlende Werkzeuge (Pakete): {', '.join(sorted(missing))}")
+        if not assume_yes and ask("  Jetzt mit sudo installieren? [j/N] "):
+            subprocess.run(["sudo", "apt-get", "install", "-y", *sorted(missing)])
+        else:
+            emit(f"  Nachholen mit: sudo apt install {' '.join(sorted(missing))}")
+    if not assume_yes:
+        emit(f"⚠ Es werden {len(files)} Dateien repariert; für jede entsteht eine")
+        emit("  Kopie *_repaired.* – die Originale bleiben unverändert.")
+        if not ask("  Fortfahren? [j/N] "):
+            emit("Abgebrochen – es wurde nichts verändert.")
+            return 1, None
+    repaired = failed = 0
+    total = len(files)
+    for index, path in enumerate(files, 1):
+        emit(f"[{index}/{total}] {path.name} ({CATEGORY_LABEL[category_of(path)]}) …")
+        code, _ = repair(path, out_dir, assume_yes=True, emit=emit)
+        if code == 0:
+            repaired += 1
+        else:
+            failed += 1
+    emit(f"→ Zusammenfassung: {repaired}/{total} repariert, {failed} fehlgeschlagen.")
+    target_dir = Path(out_dir).expanduser() if out_dir else folder
+    if repaired:
+        emit(f"✔ Reparierte Kopien liegen in {target_dir}.")
+        return 0, target_dir
+    emit("✘ Keine Datei konnte repariert werden.")
+    return 1, target_dir
 
 
 def device_partitions(dev: Path):
@@ -725,9 +823,13 @@ def cli(argv) -> int:
     parser.add_argument("--version", action="version", version=f"Repair Tool {VERSION}")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("gui", help="Grafische Oberfläche starten")
-    p_repair = sub.add_parser("repair", help="Datei oder Gerät analysieren und reparieren")
-    p_repair.add_argument("file", help="Zu untersuchende Datei oder Gerät (z. B. /dev/sdb)")
+    p_repair = sub.add_parser(
+        "repair", help="Datei, Ordner oder Gerät analysieren und reparieren")
+    p_repair.add_argument(
+        "file", help="Zu untersuchende Datei, Ordner oder Gerät (z. B. /dev/sdb)")
     p_repair.add_argument("--out", default=None, help="Zielordner für die reparierte Kopie")
+    p_repair.add_argument("-r", "--recursive", action="store_true",
+                          help="Bei Ordnern Unterordner einbeziehen")
     p_repair.add_argument("--analyze", action="store_true",
                           help="Nur analysieren, nichts schreiben")
     p_repair.add_argument("--yes", action="store_true",
@@ -744,6 +846,14 @@ def cli(argv) -> int:
 
     if args.command == "repair":
         path = Path(args.file).expanduser()
+        if path.is_dir():
+            for line in analyze_folder(path, recursive=args.recursive):
+                print(line)
+            if args.analyze:
+                return 0
+            code, _ = repair_folder(path, args.out,
+                                    recursive=args.recursive, assume_yes=args.yes)
+            return code
         if is_block_device(path):
             for line in analyze_device(path):
                 print(line)
@@ -810,6 +920,7 @@ def run_gui():
             self.proc = None
             self.current_file = None
             self.is_device = False
+            self.is_folder = False
             self.running_carve = False
             self.result_file = None
 
@@ -829,6 +940,10 @@ def run_gui():
             ttk.Checkbutton(
                 header, text="Nur analysieren", variable=self.analyze_only
             ).pack(side="right")
+            self.recursive_var = tk.BooleanVar(value=False)
+            ttk.Checkbutton(
+                header, text="Unterordner einbeziehen", variable=self.recursive_var
+            ).pack(side="right")
 
             body = ttk.Frame(root, padding=(10, 0, 10, 5))
             body.pack(fill="both", expand=True)
@@ -839,6 +954,11 @@ def run_gui():
                 panel, text="📂 Datei wählen …", width=34, command=self.choose_file
             )
             self.choose_button.pack(fill="x", pady=(0, 6))
+            self.folder_button = ttk.Button(
+                panel, text="🗂 Ordner wählen …", width=34,
+                command=self.choose_folder,
+            )
+            self.folder_button.pack(fill="x", pady=(0, 6))
             self.device_button = ttk.Button(
                 panel, text="🔌 USB-Stick / Laufwerk …", width=34,
                 command=self.choose_device,
@@ -862,9 +982,9 @@ def run_gui():
                 command=self.open_result,
             )
             self.open_button.pack(fill="x", pady=2)
-            self.action_buttons = [self.choose_button, self.device_button,
-                                   self.repair_button, self.carve_button,
-                                   self.update_button]
+            self.action_buttons = [self.choose_button, self.folder_button,
+                                   self.device_button, self.repair_button,
+                                   self.carve_button, self.update_button]
 
             log_frame = ttk.LabelFrame(body, text="Protokoll", padding=5)
             log_frame.pack(side="right", fill="both", expand=True)
@@ -926,6 +1046,7 @@ def run_gui():
                 return
             self.current_file = Path(path)
             self.is_device = is_disk_image(self.current_file)
+            self.is_folder = False
             self.running_carve = False
             self.result_file = None
             self.open_button.configure(state="disabled")
@@ -934,6 +1055,28 @@ def run_gui():
             )
             self.repair_button.configure(state="normal")
             self.carve_button.configure(state="normal")
+            self.start(analyze_only=True)
+
+        def choose_folder(self):
+            if self.proc and self.proc.poll() is None:
+                messagebox.showwarning("Läuft bereits", "Es läuft bereits eine Aktion.")
+                return
+            path = filedialog.askdirectory(
+                title="Ordner mit zu reparierenden Dateien auswählen "
+                      "(auch eingebundene Cloud-Laufwerke)",
+                parent=self.root,
+            )
+            if not path:
+                return
+            self.current_file = Path(path)
+            self.is_device = False
+            self.is_folder = True
+            self.running_carve = False
+            self.result_file = None
+            self.open_button.configure(state="disabled")
+            self.file_var.set(f"{path} (Ordner)")
+            self.repair_button.configure(state="normal")
+            self.carve_button.configure(state="disabled")
             self.start(analyze_only=True)
 
         def choose_device(self):
@@ -988,6 +1131,7 @@ def run_gui():
         def select_device(self, device):
             self.current_file = device
             self.is_device = True
+            self.is_folder = False
             self.result_file = None
             self.open_button.configure(state="disabled")
             self.file_var.set(f"{device} (Gerät)")
@@ -1056,6 +1200,8 @@ def run_gui():
             if analyze_only:
                 command = [sys.executable, str(script), "repair",
                            str(self.current_file), "--analyze"]
+                if self.is_folder and self.recursive_var.get():
+                    command.append("-r")
                 if self.is_device:
                     privilege = self.privilege_helper()
                     if privilege:
@@ -1105,9 +1251,15 @@ def run_gui():
                         return
                     steps.append((f"Installiere {package} …",
                                   [sudo, "apt-get", "install", "-y", package]))
-                steps.append((f"Repariere {target_name} …",
-                              [sys.executable, str(script), "repair",
-                               str(self.current_file), "--yes"]))
+                folder_command = [sys.executable, str(script), "repair",
+                                  str(self.current_file), "--yes"]
+                if self.is_folder:
+                    if self.recursive_var.get():
+                        folder_command.append("-r")
+                    steps.append((f"Repariere Ordner {target_name} …",
+                                  folder_command))
+                else:
+                    steps.append((f"Repariere {target_name} …", folder_command))
             self.running_analyze = analyze_only
             self.set_busy(True, "Läuft …")
             self.log("\n" + "─" * 56 + "\n")
@@ -1118,6 +1270,15 @@ def run_gui():
                 for tool in ("sfdisk", "fsck.fat", "e2fsck"):
                     if not shutil.which(tool):
                         return DEVICE_PACKAGES[tool]
+                return None
+            if path.is_dir():
+                for candidate in iter_supported_files(path, recursive=True):
+                    tool, package = tool_for(category_of(candidate))
+                    if tool == "magick":
+                        if not magick_bin():
+                            return package
+                    elif not shutil.which(tool):
+                        return package
                 return None
             mime, _ = file_info(path)
             category = detect_category(path, mime)
@@ -1144,6 +1305,15 @@ def run_gui():
                     percent = progress_from_output(line)
                     if percent is not None:
                         self.queue.put(("PROGRESS", percent))
+                        continue
+                    folder_match = FOLDER_RE.match(clean.strip())
+                    if folder_match:
+                        self.queue.put((
+                            "FOLDER",
+                            int(folder_match.group(1)),
+                            int(folder_match.group(2)),
+                            folder_match.group(3),
+                        ))
                 code = self.proc.wait()
                 if code != 0:
                     self.queue.put(
@@ -1167,6 +1337,13 @@ def run_gui():
                             self.set_step(item[1], item[2], item[3])
                         elif tag == "PROGRESS":
                             self.set_progress(item[1])
+                        elif tag == "FOLDER":
+                            self.status_var.set(
+                                f"Repariere {item[3]} ({item[1]}/{item[2]})"
+                            )
+                            self.set_progress(
+                                100.0 * item[1] / item[2] if item[2] else 0
+                            )
                     else:
                         self.log(item)
             except queue.Empty:
@@ -1194,6 +1371,12 @@ def run_gui():
                     self.status_var.set(f"Fertig – Backup in {backup_dir}")
                 else:
                     self.status_var.set("Beendet – kein Backup erstellt")
+            elif self.is_folder:
+                self.result_file = self.current_file
+                self.open_button.configure(state="normal")
+                self.status_var.set(
+                    f"Fertig – reparierte Kopien in {self.current_file}"
+                )
             else:
                 suffix = self.current_file.suffix.lower() or ""
                 candidate = self.current_file.parent / (
