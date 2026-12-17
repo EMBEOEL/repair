@@ -21,7 +21,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 IMAGE_EXTS = {"jpg", "jpeg", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "avif"}
 MEDIA_EXTS = {"mp4", "mkv", "mov", "avi", "webm", "mp3", "flac", "ogg", "wav", "m4a", "aac"}
@@ -85,7 +85,50 @@ def progress_from_output(line: str):
 FOLDER_RE = re.compile(r"^\[(\d+)/(\d+)\]\s+(.*)")
 
 
+def detect_category_fast(path: Path):
+    """Erkennt das Format aus den ersten Bytes – ohne Subprozess.
+
+    Rückfallebene für mehrdeutige Formate (z. B. BMP) ist `file`.
+    """
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(32)
+    except OSError:
+        return None
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image"
+    if head.startswith((b"II*\x00", b"MM\x00*")):
+        return "image"
+    if head[:4] == b"RIFF":
+        if head[8:12] == b"WEBP":
+            return "image"
+        if head[8:12] in (b"AVI ", b"WAVE"):
+            return "media"
+    if head[4:8] == b"ftyp":
+        if head[8:12] in (b"avif", b"avis", b"heic", b"heix", b"heim",
+                          b"heis", b"hevc", b"hevx", b"mif1", b"msf1"):
+            return "image"
+        return "media"
+    if head.startswith(b"%PDF"):
+        return "pdf"
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        return "zip"
+    if head.startswith((b"fLaC", b"OggS", b"ID3", b"\x1aE\xdf\xa3")):
+        return "media"
+    if len(head) >= 2 and head[0:1] == b"\xff" and head[1:2] >= b"\xe0" \
+            and head[1:2] <= b"\xef":
+        return "media"
+    return None
+
+
 def category_of(path: Path):
+    category = detect_category_fast(path)
+    if category:
+        return category
     mime, _ = file_info(path)
     return detect_category(path, mime)
 
@@ -114,7 +157,8 @@ def analyze_folder(folder: Path, recursive: bool = False):
     lines.append(f"Unterstützte Dateien: {len(files)} ({scope})")
     counts = {}
     for path in files:
-        counts[category_of(path)] = counts.get(category_of(path), 0) + 1
+        category = category_of(path)
+        counts[category] = counts.get(category, 0) + 1
     for cat in sorted(counts):
         lines.append(f"  - {CATEGORY_LABEL[cat]}: {counts[cat]}")
     images = sum(1 for _ in folder.glob("**/*" if recursive else "*")
@@ -744,12 +788,15 @@ def ensure_tool(tool: str, package: str, assume_yes: bool, emit=print) -> bool:
 
 def repair(path: Path, out_dir=None, assume_yes: bool = False, emit=print):
     """Repariert die Datei in eine Kopie. Gibt (exit_code, zielpfad) zurück."""
-    mime, _ = file_info(path)
-    category = detect_category(path, mime)
+    category = detect_category_fast(path)
+    mime = ""
+    if not category:
+        mime, _ = file_info(path)
+        category = detect_category(path, mime)
     if not category:
         emit("✘ Kein unterstütztes Format erkannt.")
         return 1, None
-    emit(f"Kategorie: {CATEGORY_LABEL[category]} – {mime or 'anhand der Dateiendung'}")
+    emit(f"Kategorie: {CATEGORY_LABEL[category]} – {mime or 'anhand der Signatur'}")
 
     tool, package = tool_for(category)
     if not ensure_tool(tool, package, assume_yes, emit):
@@ -767,39 +814,41 @@ def repair(path: Path, out_dir=None, assume_yes: bool = False, emit=print):
             magick = magick_bin()
             emit("→ Bild wird neu kodiert …")
             result = subprocess.run(
-                [magick, str(path), str(out)], capture_output=True, text=True
+                [magick, str(path), str(out)],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0 and (result.stderr or "").strip():
                 emit("  " + result.stderr.strip().splitlines()[-1][:400])
         elif category == "pdf":
             emit("→ PDF wird mit qpdf repariert …")
             result = subprocess.run(
-                ["qpdf", str(path), str(out)], capture_output=True, text=True
+                ["qpdf", str(path), str(out)],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0 and shutil.which("gs"):
                 emit("→ qpdf fehlgeschlagen – Versuch mit Ghostscript …")
                 result = subprocess.run(
                     ["gs", "-o", str(out), "-sDEVICE=pdfwrite", "-dBATCH", "-dNOPAUSE",
                      "-dQUIET", str(path)],
-                    capture_output=True, text=True,
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL,
                 )
         elif category == "media":
             emit("→ Container wird mit ffmpeg neu geschrieben (Stream-Kopie) …")
             result = subprocess.run(
                 ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-c", "copy", str(out)],
-                capture_output=True, text=True,
+                capture_output=True, text=True, stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 emit("→ Stream-Kopie fehlgeschlagen – Versuch mit Neu-Kodierung …")
                 result = subprocess.run(
                     ["ffmpeg", "-y", "-v", "error", "-i", str(path), str(out)],
-                    capture_output=True, text=True,
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL,
                 )
         else:
             emit("→ Archiv wird mit zip -FF repariert …")
             result = subprocess.run(
                 ["zip", "-FF", str(path), "--out", str(out)],
-                capture_output=True, text=True,
+                capture_output=True, text=True, input="y\n" * 8,
             )
     except OSError as error:
         emit(f"✘ Werkzeug konnte nicht gestartet werden: {error}")
@@ -816,6 +865,8 @@ def repair(path: Path, out_dir=None, assume_yes: bool = False, emit=print):
 
 
 def cli(argv) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(
         prog="repair-tool",
         description="Repair Tool – unleserliche Dateien analysieren und reparieren.",
