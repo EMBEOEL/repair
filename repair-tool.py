@@ -21,7 +21,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 
 IMAGE_EXTS = {"jpg", "jpeg", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "avif"}
 MEDIA_EXTS = {"mp4", "mkv", "mov", "avi", "webm", "mp3", "flac", "ogg", "wav", "m4a", "aac"}
@@ -854,12 +854,44 @@ def repair(path: Path, out_dir=None, assume_yes: bool = False, emit=print):
         emit(f"✘ Werkzeug konnte nicht gestartet werden: {error}")
         return 1, None
 
-    if out.exists() and out.stat().st_size > 0:
-        emit(f"✔ Reparierte Datei erstellt: {out}")
-        emit(f"  Größe: {out.stat().st_size:,} Bytes".replace(",", "."))
-        emit("  Bitte Ergebnis öffnen und prüfen – bei schweren Schäden")
-        emit("  kann nur ein Teil der Daten gerettet werden.")
-        return 0, out
+    if not (out.exists() and out.stat().st_size > 0):
+        emit("✘ Reparatur nicht erfolgreich – Original wurde nicht verändert.")
+        return 1, None
+
+    emit("→ Ergebnis wird geprüft …")
+    if category == "image":
+        check = subprocess.run(
+            [magick, str(out), "null:"], capture_output=True, text=True,
+            stdin=subprocess.DEVNULL,
+        )
+    elif category == "pdf":
+        check = subprocess.run(
+            ["qpdf", "--check", str(out)], capture_output=True, text=True,
+            stdin=subprocess.DEVNULL,
+        )
+    elif category == "media":
+        check = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(out), "-f", "null", "-"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        )
+    else:
+        check = subprocess.run(
+            ["zip", "-T", str(out)], capture_output=True, text=True,
+            stdin=subprocess.DEVNULL,
+        )
+    if check.returncode != 0:
+        out.unlink(missing_ok=True)
+        emit("✘ Prüfung fehlgeschlagen: Die erzeugte Kopie ist nicht lesbar.")
+        emit("  Kopie wurde entfernt – Original unverändert.")
+        emit("  Tipp: Für stark beschädigte Dateien Photorec im Geräte-/Image-Modus")
+        emit("  verwenden (stellt Inhalte per Signatur-Suche wieder her).")
+        return 1, None
+
+    emit(f"✔ Reparierte Datei erstellt und geprüft: {out}")
+    emit(f"  Größe: {out.stat().st_size:,} Bytes".replace(",", "."))
+    emit("  Bitte Ergebnis öffnen und prüfen – bei schweren Schäden")
+    emit("  kann nur ein Teil der Daten gerettet werden.")
+    return 0, out
     emit("✘ Reparatur nicht erfolgreich – Original wurde nicht verändert.")
     return 1, None
 
