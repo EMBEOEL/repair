@@ -11,17 +11,20 @@ bei Geräten wird vor jedem Eingriff ein Backup der Partitionstabelle erstellt.
 """
 
 import argparse
+import argparse
 import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from pathlib import Path
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 
 IMAGE_EXTS = {"jpg", "jpeg", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "avif"}
 MEDIA_EXTS = {"mp4", "mkv", "mov", "avi", "webm", "mp3", "flac", "ogg", "wav", "m4a", "aac"}
@@ -72,7 +75,10 @@ def sanitize_output(line: str):
 
 
 def progress_from_output(line: str):
-    """Liefert den Fortschritt in Prozent aus photorecs 'Reading sector X/Y'."""
+    """Liefert den Fortschritt in Prozent (photorec-Sektor oder [NN%]-Zeile)."""
+    percent_match = PERCENT_RE.match(line)
+    if percent_match:
+        return float(percent_match.group(1))
     match = SECTOR_RE.search(line)
     if not match:
         return None
@@ -83,6 +89,7 @@ def progress_from_output(line: str):
 
 
 FOLDER_RE = re.compile(r"^\[(\d+)/(\d+)\]\s+(.*)")
+PERCENT_RE = re.compile(r"^\[(\d{1,3})\s?%\]")
 
 
 def detect_category_fast(path: Path):
@@ -446,6 +453,71 @@ def analyze_image_file(image: Path):
     return lines
 
 
+def device_size_bytes(path: Path) -> int:
+    """Größe eines Blockgeräts oder Images in Bytes."""
+    result = subprocess.run(["blockdev", "--getsize64", str(path)],
+                            capture_output=True, text=True)
+    if result.returncode == 0 and (result.stdout or "").strip().isdigit():
+        return int(result.stdout.strip())
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def scanned_bytes(pid: int) -> int:
+    """Bytes, die ein Prozess insgesamt gelesen hat (/proc/<pid>/io, rchar)."""
+    try:
+        with open(f"/proc/{pid}/io", "r") as handle:
+            for line in handle:
+                if line.startswith("rchar:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def run_with_progress(command, total_bytes: int, label: str, emit=print):
+    """Führt einen Befehl aus, streamt seine Ausgabe und meldet den
+    Lesefortschritt in Prozent (für die Fortschrittsleiste der GUI).
+    Gibt (exit_code, gesammelte_ausgabe) zurück."""
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, bufsize=1,
+    )
+    collected = []
+    stop = threading.Event()
+
+    def monitor():
+        last_percent = 0.0
+        last_report = 0.0
+        while not stop.wait(1.0):
+            if process.poll() is not None:
+                break
+            done = scanned_bytes(process.pid)
+            if total_bytes <= 0 or done <= 0:
+                continue
+            percent = min(99.0, 100.0 * done / total_bytes)
+            now = time.time()
+            if percent - last_percent >= 2.0 or now - last_report >= 10.0:
+                done_mb = done / (1024 * 1024)
+                total_mb = total_bytes / (1024 * 1024)
+                emit(f"[{percent:.0f}%] {label}: {done_mb:,.0f} von "
+                     f"{total_mb:,.0f} MB gelesen".replace(",", "."))
+                last_percent = percent
+                last_report = now
+
+    threading.Thread(target=monitor, daemon=True).start()
+    for line in process.stdout:
+        text = line.rstrip()
+        if text:
+            emit(text)
+            collected.append(text)
+    process.wait()
+    stop.set()
+    return process.returncode, "\n".join(collected)
+
+
 def repair_device(dev: Path, out_dir=None, assume_yes: bool = False, emit=print,
                   backup_name: str = None):
     """Repariert ein Blockgerät. Gibt (exit_code, backup_verzeichnis) zurück."""
@@ -514,8 +586,10 @@ def repair_device(dev: Path, out_dir=None, assume_yes: bool = False, emit=print,
     else:
         emit("→ Partitionstabelle defekt/unlesbar – Versuch mit gpart (Heuristik) …")
         if shutil.which("gpart"):
-            guess = subprocess.run(["gpart", str(dev)], capture_output=True, text=True)
-            output = ((guess.stdout or "") + (guess.stderr or "")).strip()
+            emit("  gpart durchsucht jetzt das gesamte Gerät – je nach Größe")
+            emit("  kann das sehr lange dauern; der Fortschritt wird angezeigt.")
+            code, output = run_with_progress(
+                ["gpart", str(dev)], device_size_bytes(dev), "gpart", emit=emit)
             found = [line.strip() for line in output.splitlines()
                      if "possible partition" in line.lower()
                      or line.strip().startswith("Primary partition")]
@@ -1001,6 +1075,7 @@ def run_gui():
             self.root = root
             self.queue = queue.Queue()
             self.proc = None
+            self.cancel_requested = False
             self.current_file = None
             self.is_device = False
             self.is_folder = False
@@ -1085,6 +1160,10 @@ def run_gui():
                                                        expand=True, padx=(0, 8))
             self.progress = ttk.Progressbar(bottom, mode="indeterminate", length=160)
             self.progress.pack(side="right", padx=(0, 8), pady=4)
+            self.cancel_button = ttk.Button(
+                bottom, text="⏹ Abbrechen", state="disabled", command=self.cancel
+            )
+            self.cancel_button.pack(side="right", padx=6, pady=4)
             ttk.Button(bottom, text="✕ Beenden", command=self.on_close).pack(
                 side="right", padx=6, pady=4
             )
@@ -1102,6 +1181,9 @@ def run_gui():
             state = "disabled" if busy else "normal"
             for button in self.action_buttons:
                 button.configure(state=state)
+            self.cancel_button.configure(state="normal" if busy else "disabled")
+            if busy:
+                self.cancel_requested = False
             self.status_var.set(status)
             if busy:
                 self.progress.configure(mode="indeterminate", value=0)
@@ -1379,7 +1461,7 @@ def run_gui():
                 self.queue.put(("STEP", label, index, total))
                 self.proc = subprocess.Popen(
                     step, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, bufsize=1,
+                    text=True, bufsize=1, start_new_session=True,
                 )
                 for line in self.proc.stdout:
                     clean = sanitize_output(line)
@@ -1398,6 +1480,10 @@ def run_gui():
                             folder_match.group(3),
                         ))
                 code = self.proc.wait()
+                if self.cancel_requested:
+                    self.queue.put("\n⏹ Vorgang wurde abgebrochen.\n")
+                    self.queue.put(("DONE", False))
+                    return
                 if code != 0:
                     self.queue.put(
                         f"\n(Schritt beendet mit Exit-Code {code})\n"
@@ -1405,6 +1491,50 @@ def run_gui():
                     failed = True
                     break
             self.queue.put(("DONE", failed))
+
+        def cancel(self):
+            if not (self.proc and self.proc.poll() is None):
+                return
+            self.cancel_requested = True
+            self.cancel_button.configure(state="disabled")
+            self.status_var.set("Abbrechen …")
+            self.log("\n⏹ Abbrechen angefordert – Vorgang wird beendet …\n")
+            threading.Thread(target=self.cancel_worker, daemon=True).start()
+
+        def kill_process_tree(self, sig):
+            proc = self.proc
+            if not proc:
+                return
+            try:
+                pgid = os.getpgid(proc.pid)
+            except (ProcessLookupError, OSError):
+                pgid = None
+            if pgid:
+                try:
+                    os.killpg(pgid, sig)
+                    return
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            try:
+                proc.send_signal(sig)
+            except (ProcessLookupError, OSError):
+                return
+            if pgid:
+                helper = self.privilege_helper()
+                if helper:
+                    name = "KILL" if sig == signal.SIGKILL else "TERM"
+                    subprocess.Popen(
+                        [helper, "kill", "-s", name, str(-pgid)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+
+        def cancel_worker(self):
+            self.kill_process_tree(signal.SIGTERM)
+            for _ in range(30):
+                if not self.proc or self.proc.poll() is not None:
+                    return
+                time.sleep(0.2)
+            self.kill_process_tree(signal.SIGKILL)
 
         def poll(self):
             try:
@@ -1434,6 +1564,10 @@ def run_gui():
             self.root.after(100, self.poll)
 
         def finish(self, failed):
+            if self.cancel_requested:
+                self.status_var.set("⏹ Abgebrochen – Vorgang wurde beendet")
+                self.set_busy(False, self.status_var.get())
+                return
             if failed:
                 self.status_var.set("Fehler – Details im Protokoll")
             elif self.running_analyze:
@@ -1504,7 +1638,8 @@ def run_gui():
         def update_worker(self):
             self.proc = subprocess.Popen(
                 ["git", "-C", str(script.parent), "pull", "--ff-only"],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, start_new_session=True,
             )
             for line in self.proc.stdout:
                 self.queue.put(line)
@@ -1534,7 +1669,16 @@ def run_gui():
                     "Läuft noch", "Eine Aktion läuft noch. Trotzdem beenden?"
                 ):
                     return
-                self.proc.terminate()
+                self.cancel_requested = True
+                self.cancel_button.configure(state="disabled")
+                self.kill_process_tree(signal.SIGTERM)
+                for _ in range(25):
+                    if self.proc.poll() is not None:
+                        break
+                    self.root.update()
+                    time.sleep(0.2)
+                if self.proc.poll() is None:
+                    self.kill_process_tree(signal.SIGKILL)
             self.root.destroy()
 
     root = tk.Tk()
